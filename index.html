@@ -664,7 +664,8 @@
     if (via === 'wechat') {
       var wechatText = 'WeChat ID: mmm13576695921\n\n' + body;
       if (navigator.clipboard) { navigator.clipboard.writeText(wechatText); }
-      alert('WeChat ID copied: mmm13576695921\nOpen WeChat, search this ID to add us, and paste your inquiry.');
+      alert('WeChat ID copied: mmm13576695921\nWeChat will open now. Search this ID to add us, and paste your inquiry in the friend request.');
+      window.location.href = 'weixin://';
     } else if (via === 'whatsapp') {
       window.open('https://wa.me/8615570233950?text=' + encodeURIComponent(body), '_blank');
     } else {
