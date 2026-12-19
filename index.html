@@ -496,7 +496,7 @@
           <div style="display:flex;gap:12px;flex-wrap:wrap">
             <button class="btn btn-blue submit-btn" type="submit" data-via="email" style="flex:1;min-width:180px">Send via Email</button>
             <button class="btn submit-btn" type="submit" data-via="whatsapp" style="flex:1;min-width:160px;background:#25D366;color:#fff">Send via WhatsApp</button>
-            <button class="btn submit-btn" type="submit" data-via="wechat" style="flex:1;min-width:160px;background:#07C160;color:#fff">Send via WeChat</button>
+            <button class="btn submit-btn" type="submit" data-via="wechat" style="flex:1;min-width:160px;background:#07C160;color:#fff">Copy for WeChat</button>
           </div>
         </form>
       </div>
@@ -663,9 +663,24 @@
     var body = lines.join('\n');
     if (via === 'wechat') {
       var wechatText = 'WeChat ID: mmm13576695921\n\n' + body;
-      if (navigator.clipboard) { navigator.clipboard.writeText(wechatText); }
-      alert('WeChat ID copied: mmm13576695921\nWeChat will open now. Search this ID to add us, and paste your inquiry in the friend request.');
+      var copied = false;
+      var ta = document.createElement('textarea');
+      ta.value = wechatText;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      try { copied = document.execCommand('copy'); } catch (err) { copied = false; }
+      document.body.removeChild(ta);
+      if (!copied && navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(wechatText);
+        copied = true;
+      }
+      alert(copied
+        ? 'Copied to YOUR clipboard.\n\nNext: open WeChat on this device, search WeChat ID mmm13576695921, add us, then paste and send.\n\nNothing has been sent to us yet.'
+        : 'Copy did not work in this browser.\n\nPlease open WeChat, search WeChat ID mmm13576695921, add us, and send your inquiry there. Your form is still on this page.');
       window.location.href = 'weixin://';
+      return;
     } else if (via === 'whatsapp') {
       window.open('https://wa.me/8615570233950?text=' + encodeURIComponent(body), '_blank');
     } else {
