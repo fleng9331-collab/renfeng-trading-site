@@ -495,7 +495,8 @@
           </div>
           <div style="display:flex;gap:12px;flex-wrap:wrap">
             <button class="btn btn-blue submit-btn" type="submit" data-via="email" style="flex:1;min-width:180px">Send via Email</button>
-            <button class="btn submit-btn" type="submit" data-via="whatsapp" style="flex:1;min-width:180px;background:#25D366;color:#fff">Send via WhatsApp</button>
+            <button class="btn submit-btn" type="submit" data-via="whatsapp" style="flex:1;min-width:160px;background:#25D366;color:#fff">Send via WhatsApp</button>
+            <button class="btn submit-btn" type="submit" data-via="wechat" style="flex:1;min-width:160px;background:#07C160;color:#fff">Send via WeChat</button>
           </div>
         </form>
       </div>
@@ -520,6 +521,7 @@
           <p><span class="k">Contact:</span>Ethan Ren</p>
           <p><span class="k">WhatsApp:</span>@renfengtrading</p>
           <p><span class="k">Email:</span>fleng9331@gmail.com</p>
+          <p><span class="k">WeChat:</span>mmm13576695921</p>
         </div>
       </div>
       <div class="footer-links">
@@ -659,7 +661,11 @@
       'Message: ' + v('f-message')
     ];
     var body = lines.join('\n');
-    if (via === 'whatsapp') {
+    if (via === 'wechat') {
+      var wechatText = 'WeChat ID: mmm13576695921\n\n' + body;
+      if (navigator.clipboard) { navigator.clipboard.writeText(wechatText); }
+      alert('WeChat ID copied: mmm13576695921\nOpen WeChat, search this ID to add us, and paste your inquiry.');
+    } else if (via === 'whatsapp') {
       window.open('https://wa.me/8615570233950?text=' + encodeURIComponent(body), '_blank');
     } else {
       window.location.href = 'mailto:fleng9331@gmail.com?subject=' + encodeURIComponent('Website Inquiry - ' + v('f-product')) + '&body=' + encodeURIComponent(body);
