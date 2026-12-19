@@ -676,7 +676,20 @@
         navigator.clipboard.writeText(wechatText);
         copied = true;
       }
-      window.location.href = 'weixin://';
+      var modal = document.createElement('div');
+      modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px';
+      modal.innerHTML = '<div style="background:#fff;border-radius:16px;max-width:480px;width:100%;padding:24px;max-height:85vh;overflow:auto">'
+        + '<h3 style="margin:0 0 12px">Copied for WeChat</h3>'
+        + '<p style="margin:0 0 8px">WeChat ID: <b>mmm13576695921</b></p>'
+        + '<pre style="white-space:pre-wrap;background:#f1f5f9;border-radius:8px;padding:12px;font-size:13px;margin:0 0 16px"></pre>'
+        + '<p style="margin:0 0 16px;color:#475569;font-size:14px">Tap below to open WeChat, search the ID above, add us, then paste.</p>'
+        + '<button id="openWechatBtn" style="width:100%;background:#07C160;color:#fff;border:0;border-radius:10px;padding:14px;font-size:16px;font-weight:700;margin-bottom:10px">Open WeChat</button>'
+        + '<button id="closeWechatBtn" style="width:100%;background:#e2e8f0;border:0;border-radius:10px;padding:12px;font-size:15px">Close</button>'
+        + '</div>';
+      modal.querySelector('pre').textContent = wechatText;
+      document.body.appendChild(modal);
+      modal.querySelector('#openWechatBtn').addEventListener('click', function(){ window.location.href = 'weixin://'; });
+      modal.querySelector('#closeWechatBtn').addEventListener('click', function(){ modal.remove(); });
       return;
     } else if (via === 'whatsapp') {
       window.open('https://wa.me/8615570233950?text=' + encodeURIComponent(body), '_blank');
