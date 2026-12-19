@@ -676,9 +676,6 @@
         navigator.clipboard.writeText(wechatText);
         copied = true;
       }
-      alert(copied
-        ? 'Copied to YOUR clipboard.\n\nNext: open WeChat on this device, search WeChat ID mmm13576695921, add us, then paste and send.\n\nNothing has been sent to us yet.'
-        : 'Copy did not work in this browser.\n\nPlease open WeChat, search WeChat ID mmm13576695921, add us, and send your inquiry there. Your form is still on this page.');
       window.location.href = 'weixin://';
       return;
     } else if (via === 'whatsapp') {
