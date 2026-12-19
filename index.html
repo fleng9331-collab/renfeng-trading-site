@@ -488,7 +488,10 @@
             <label for="f-message">Message *</label>
             <textarea id="f-message" name="message" rows="4" placeholder="Provide any details about specifications, certifications, or packaging..." required></textarea>
           </div>
-          <button class="btn btn-blue submit-btn" type="submit">Submit Inquiry</button>
+          <div style="display:flex;gap:12px;flex-wrap:wrap">
+            <button class="btn btn-blue submit-btn" type="submit" data-via="email" style="flex:1;min-width:180px">Send via Email</button>
+            <button class="btn submit-btn" type="submit" data-via="whatsapp" style="flex:1;min-width:180px;background:#25D366;color:#fff">Send via WhatsApp</button>
+          </div>
         </form>
       </div>
 
@@ -511,6 +514,7 @@
         <div class="footer-contact">
           <p><span class="k">Contact:</span>Ethan Ren</p>
           <p><span class="k">WhatsApp:</span>@renfengtrading</p>
+          <p><span class="k">Email:</span>fleng9331@gmail.com</p>
         </div>
       </div>
       <div class="footer-links">
@@ -631,9 +635,30 @@
   var form = document.getElementById('inquiryForm');
   var formCard = document.getElementById('formCard');
   var thanks = document.getElementById('thanks');
+  var via = 'email';
+  form.querySelectorAll('button[data-via]').forEach(function(b){
+    b.addEventListener('click', function(){ via = b.getAttribute('data-via'); });
+  });
   form.addEventListener('submit', function(e){
     e.preventDefault();
     if (!form.checkValidity()) { form.reportValidity(); return; }
+    var v = function(id){ return document.getElementById(id).value.trim(); };
+    var lines = [
+      'New inquiry from Renfeng Trading website',
+      'Name: ' + v('f-name'),
+      'Company: ' + v('f-company'),
+      'Country: ' + v('f-country'),
+      'Email / WhatsApp: ' + v('f-contact'),
+      'Product Interest: ' + v('f-product'),
+      'Estimated Quantity: ' + v('f-quantity'),
+      'Message: ' + v('f-message')
+    ];
+    var body = lines.join('\n');
+    if (via === 'whatsapp') {
+      window.open('https://wa.me/8615570233950?text=' + encodeURIComponent(body), '_blank');
+    } else {
+      window.location.href = 'mailto:fleng9331@gmail.com?subject=' + encodeURIComponent('Website Inquiry - ' + v('f-product')) + '&body=' + encodeURIComponent(body);
+    }
     formCard.style.display = 'none';
     thanks.classList.add('show');
     thanks.scrollIntoView({behavior:'smooth', block:'center'});
