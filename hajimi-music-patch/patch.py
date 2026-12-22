@@ -218,6 +218,57 @@ if "RegisterMusicTools" not in b:
     print("board: music tools registered, lamp removed")
 write(board_cc, b)
 
+# ------------------------------------------- application.cc voice stop
+# Offline command words (assets index.json) come through the wake-word
+# path with text 停下/停止播放/别放了/关掉音乐. Wake detection must stay
+# on while listening/speaking (stock code only enables it for AFE), and
+# a stop phrase (or the wake word) during local music stops the song
+# immediately instead of relying on cloud ASR hearing over the speaker.
+app_path = ROOT / "main/application.cc"
+app = read(app_path)
+diag("application.cc wake handling", app,
+     r"(HandleWakeWordDetectedEvent|ConfigureWakeWordForListening|EnableWakeWordDetection)")
+if "HAJIMI voice stop" not in app:
+    app = app.replace('#include "application.h"',
+                      '#include "application.h"\n'
+                      'namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong(); }  // HAJIMI voice stop',
+                      1)
+    anchor = "    auto wake_word = audio_service_.GetLastWakeWord();"
+    if anchor not in app:
+        sys.exit("FATAL: wake_word anchor not found in application.cc")
+    stop_block = anchor + r'''
+    // HAJIMI voice stop: offline stop phrases stop local music at once.
+    const bool hajimi_stop_phrase =
+        wake_word.find("停") != std::string::npos ||
+        wake_word.find("别放") != std::string::npos ||
+        wake_word.find("关掉音乐") != std::string::npos;
+    if (hajimi_stop_phrase || hajimi::IsLocalSongPlaying()) {
+        if (hajimi::IsLocalSongPlaying()) {
+            hajimi::StopLocalSong();
+            AbortSpeaking(kAbortReasonWakeWordDetected);
+            while (audio_service_.PopPacketFromSendQueue())
+                ;
+            if (hajimi_stop_phrase) {
+                play_popup_on_listening_ = true;
+                SetListeningMode(GetDefaultListeningMode());
+                return;
+            }
+            // Wake word during music: song stopped, fall through to invoke.
+        } else if (hajimi_stop_phrase) {
+            audio_service_.EnableWakeWordDetection(true);
+            return;
+        }
+    }'''
+    app = app.replace(anchor, stop_block, 1)
+    # Keep offline command detection alive in listening/speaking states.
+    app = app.replace("audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());",
+                      "audio_service_.EnableWakeWordDetection(true);  // HAJIMI voice stop")
+    app = re.sub(r"#ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING.*?#endif",
+                 "audio_service_.EnableWakeWordDetection(true);  // HAJIMI voice stop",
+                 app, count=1, flags=re.S)
+    write(app_path, app)
+    print("application.cc: voice stop + wake-in-listening enabled")
+
 # ------------------------------------------------------------- CMake check
 cmake = read(ROOT / "main/CMakeLists.txt")
 diag("CMakeLists board glob", cmake, r"(GLOB|BOARD_TYPE|boards/)")

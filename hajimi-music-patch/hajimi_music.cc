@@ -258,7 +258,12 @@ bool PlayLocalSong(std::string* msg) {
     return true;
 }
 
-void StopLocalSong() { g_stop = true; }
+void StopLocalSong() {
+    if (!g_playing) return;
+    g_stop = true;
+    // Clear already-queued PCM so the song stops now, not seconds later.
+    Application::GetInstance().GetAudioService().ResetDecoder();
+}
 bool IsLocalSongPlaying() { return g_playing.load(); }
 
 void RegisterMusicTools() {
