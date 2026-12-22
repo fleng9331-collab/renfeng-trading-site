@@ -26,7 +26,7 @@ jobs:
           p='main/boards/bread-compact-wifi-lcd/config.h'
           s=open(p).read()
           block=re.search(r'#ifdef CONFIG_LCD_ST7735_128X160(.*?)#endif',s,re.S).group(0)
-          new=block.replace('DISPLAY_MIRROR_X true','DISPLAY_MIRROR_X false')
+          new=block
           open(p,'w').write(s.replace(block,new))
           print(new)
           PY
