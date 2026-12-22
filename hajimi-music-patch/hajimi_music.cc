@@ -117,7 +117,7 @@ void PlaybackTask(void* arg) {
     g_playing = true;
 
     // Let the model's spoken reply finish before music starts.
-    for (int i = 0; i < 15 && !g_stop; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    for (int i = 0; i < 35 && !g_stop; i++) vTaskDelay(pdMS_TO_TICKS(100));
 
     static std::atomic<bool> decoders_registered{false};
     if (!decoders_registered.exchange(true)) {
@@ -153,6 +153,7 @@ void PlaybackTask(void* arg) {
                    (force && !pcm.empty())) {
                 size_t n = std::min<size_t>(pcm.size(), kPcmChunkSamples);
                 std::vector<int16_t> chunk(pcm.begin(), pcm.begin() + n);
+                for (auto& v : chunk) v = (int16_t)(v * 0.6f);  // leave headroom for voice stop
                 pcm.erase(pcm.begin(), pcm.begin() + n);
                 // Added by patch.py: blocks while playback queue is full
                 // (backpressure), returns false when stop requested.
@@ -222,10 +223,11 @@ void PlaybackTask(void* arg) {
                 raw.len -= raw.consumed;
             }
             int64_t now = esp_timer_get_time() / 1000;
-            if (now - last_emotion_ms >= 600) {
+            if (now - last_emotion_ms >= 350) {
                 last_emotion_ms = now;
+                static const char* frames[] = {"relaxed", "delicious", "relaxed", "sleepy"};
                 flip = !flip;
-                SetDisplay(nullptr, flip ? "delicious" : "relaxed", nullptr);
+                SetDisplay(nullptr, frames[(now / 350) % 4], nullptr);
             }
         }
     stop:
