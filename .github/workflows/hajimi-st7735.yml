@@ -21,6 +21,15 @@ jobs:
           sed -i 's/DISPLAY_RST_PIN       GPIO_NUM_45/DISPLAY_RST_PIN       GPIO_NUM_38/' main/boards/bread-compact-wifi-lcd/config.h
           sed -i 's/DISPLAY_CS_PIN        GPIO_NUM_41/DISPLAY_CS_PIN        GPIO_NUM_39/' main/boards/bread-compact-wifi-lcd/config.h
           sed -i 's/CONFIG_LCD_ST7789_240X320=y/CONFIG_LCD_ST7735_128X160=y/' main/boards/bread-compact-wifi-lcd/config.json
+          python3 - <<'PY'
+          import re
+          p='main/boards/bread-compact-wifi-lcd/config.h'
+          s=open(p).read()
+          block=re.search(r'#ifdef CONFIG_LCD_ST7735_128X160(.*?)#endif',s,re.S).group(0)
+          new=block.replace('DISPLAY_MIRROR_X true','DISPLAY_MIRROR_X false').replace('DISPLAY_SWAP_XY false','DISPLAY_SWAP_XY true')
+          open(p,'w').write(s.replace(block,new))
+          print(new)
+          PY
           grep -E 'DISPLAY_(BACKLIGHT|MOSI|CLK|DC|RST|CS)_PIN' main/boards/bread-compact-wifi-lcd/config.h
           cat main/boards/bread-compact-wifi-lcd/config.json
       - name: Build with ESP-IDF
