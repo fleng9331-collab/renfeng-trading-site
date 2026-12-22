@@ -1,0 +1,48 @@
+name: hajimi-st7735-build
+on:
+  push:
+    branches: [hajimi-build]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream xiaozhi-esp32 v2.6.0
+        uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: v2.6.0
+          path: xiaozhi
+      - name: Patch display pins and LCD type
+        run: |
+          cd xiaozhi
+          sed -i 's/DISPLAY_BACKLIGHT_PIN GPIO_NUM_42/DISPLAY_BACKLIGHT_PIN GPIO_NUM_17/' main/boards/bread-compact-wifi-lcd/config.h
+          sed -i 's/DISPLAY_RST_PIN       GPIO_NUM_45/DISPLAY_RST_PIN       GPIO_NUM_38/' main/boards/bread-compact-wifi-lcd/config.h
+          sed -i 's/DISPLAY_CS_PIN        GPIO_NUM_41/DISPLAY_CS_PIN        GPIO_NUM_39/' main/boards/bread-compact-wifi-lcd/config.h
+          sed -i 's/CONFIG_LCD_ST7789_240X320=y/CONFIG_LCD_ST7735_128X160=y/' main/boards/bread-compact-wifi-lcd/config.json
+          grep -E 'DISPLAY_(BACKLIGHT|MOSI|CLK|DC|RST|CS)_PIN' main/boards/bread-compact-wifi-lcd/config.h
+          cat main/boards/bread-compact-wifi-lcd/config.json
+      - name: Build with ESP-IDF
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.0.1
+          target: esp32s3
+          path: xiaozhi
+          command: python scripts/build.py bread-compact-wifi-lcd --name bread-compact-wifi-lcd --language zh-CN
+      - name: Collect artifact
+        run: |
+          find xiaozhi/build xiaozhi/releases -name 'merged-binary.bin' -o -name '*.zip' 2>/dev/null | head -20
+          mkdir -p out
+          cp $(find xiaozhi -name 'merged-binary.bin' | head -1) out/merged-binary-st7735.bin
+          ls -l out && sha256sum out/*
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-st7735-firmware
+          path: out/
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create hajimi-st7735-${{ github.run_number }} out/merged-binary-st7735.bin --repo ${{ github.repository }} --title "HAJIMI ST7735 firmware ${{ github.run_number }}" --notes "bread-compact-wifi-lcd ST7735 128x160 pins SCL21 SDA47 RST38 DC40 CS39 BLK17 zh-CN" || gh release upload hajimi-st7735-${{ github.run_number }} out/merged-binary-st7735.bin --repo ${{ github.repository }} --clobber
