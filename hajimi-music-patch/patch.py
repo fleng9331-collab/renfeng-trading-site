@@ -293,7 +293,7 @@ if "HAJIMI v13" not in app:
             // 停下 with nothing playing: do not start a chat. Re-arm the
             // wake engine only in idle (standby); never in listening,
             // where it would steal mic frames from the encoder.
-            if (device_state_ == kDeviceStateIdle) {
+            if (GetDeviceState() == kDeviceStateIdle) {
                 audio_service_.EnableWakeWordDetection(true);
             }
             return;
@@ -308,7 +308,7 @@ if "HAJIMI v13" not in app:
     app, n_clear = re.subn(
         r"(\w+)->SetStatus\(Lang::Strings::STANDBY\);",
         r"\1->SetStatus(Lang::Strings::STANDBY);"
-        r" \1->SetChatMessage(\"system\", \"\");  // HAJIMI v13 clear residual",
+        r' \1->SetChatMessage("system", ""); /* HAJIMI v13 clear residual */',
         app)
     print(f"application.cc: standby chat-clear inserted x{n_clear}")
     if n_clear == 0:
@@ -331,7 +331,7 @@ void Application::HajimiResetChat() {
     Schedule([this]() {
         auto display = Board::GetInstance().GetDisplay();
         if (display) display->ShowNotification("重新聆听");
-        if (device_state_ == kDeviceStateSpeaking) {
+        if (GetDeviceState() == kDeviceStateSpeaking) {
             AbortSpeaking(kAbortReasonNone);
         }
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -345,7 +345,7 @@ void Application::HajimiResetChat() {
             SetListeningMode(GetDefaultListeningMode());
             return;
         }
-        if (device_state_ == kDeviceStateIdle || !protocol_) {
+        if (GetDeviceState() == kDeviceStateIdle || !protocol_) {
             ToggleChatState();
             return;
         }
@@ -354,7 +354,7 @@ void Application::HajimiResetChat() {
         if (protocol_) protocol_->CloseAudioChannel();
         Schedule([this]() {
             vTaskDelay(pdMS_TO_TICKS(500));
-            if (device_state_ != kDeviceStateIdle) {
+            if (GetDeviceState() != kDeviceStateIdle) {
                 SetDeviceState(kDeviceStateIdle);
             }
             ToggleChatState();
