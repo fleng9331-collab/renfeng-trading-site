@@ -112,6 +112,117 @@ void SetDisplay(const char* status, const char* emotion, const char* chat) {
     if (chat) display->SetChatMessage("assistant", chat);
 }
 
+// ---- v13 multi-frame emotion animator (assets v5 frames) ------------------
+// Base emotion last set by server/stock (via OnServerEmotion) and the
+// extra Konan frames to cycle through. Frame names exist only in the
+// v5 assets (45 emotions: 21 standard + 24 animation frames); on older
+// assets SetEmotion falls back to neutral, so cycling is harmless there.
+// "greeting" and "melancholy" are bases in their own right (not frames),
+// so a server-set greeting/melancholy starts its own cycle below.
+std::atomic<bool> g_animator_started{false};
+std::atomic<bool> g_applying_frame{false};  // suppress self-notification
+char g_base_emotion[24] = "neutral";
+volatile bool g_base_changed = false;
+
+bool IsFrameName(const char* e) {
+    if (!e) return false;
+    static const char* const kFrames[] = {
+        "neutral_blink", "neutral_tilt", "neutral_tilt2",
+        "greeting_wave", "greeting_wave2",
+        "happy_wave", "happy_wave2", "happy_shake", "happy_shake2",
+        "sad_rain", "sad_rain1", "sad_rain2",
+        "melancholy1", "melancholy2",
+        "loving_heart", "loving_heart2",
+        "relaxed_note1", "relaxed_note2",
+        "sleepy_zzz", "sleepy_zzz2",
+        "laughing_shake", "thinking_tilt",
+    };
+    for (const char* f : kFrames) {
+        if (strcmp(e, f) == 0) return true;
+    }
+    return false;
+}
+
+struct FrameSet { const char* base; const char* frames[8]; int count; int period_ms; };
+const FrameSet kFrameSets[] = {
+    // Happy: wave twice, then shake side to side.
+    {"happy",      {"happy", "happy_wave", "happy_wave2", "happy_wave",
+                    "happy", "happy_shake", "happy_shake2", "happy_shake"}, 8, 380},
+    {"laughing",   {"laughing", "laughing_shake", "laughing", "laughing_shake",
+                    "funny", "laughing_shake"}, 6, 320},
+    // Greeting: raised-hand wave, alternating wave frames.
+    {"greeting",   {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave",
+                    "greeting", "greeting_wave", "greeting_wave2", "happy"}, 8, 400},
+    {"loving",     {"loving", "loving_heart", "loving_heart2", "loving_heart",
+                    "kissy", "loving_heart"}, 6, 500},
+    // Sad/crying: rain drops move (rain -> rain1 -> rain2), sad eases
+    // into melancholy at the end of the cycle.
+    {"sad",        {"sad", "sad_rain", "sad_rain1", "sad_rain2",
+                    "sad_rain1", "melancholy", "melancholy1", "melancholy2"}, 8, 550},
+    {"crying",     {"crying", "sad_rain", "sad_rain1", "sad_rain2",
+                    "sad_rain1", "sad"}, 6, 500},
+    {"melancholy", {"melancholy", "melancholy1", "melancholy2", "melancholy1"}, 4, 700},
+    // Relaxed (also the music-playing base): floating notes.
+    {"relaxed",    {"relaxed", "relaxed_note1", "relaxed_note2", "relaxed_note1",
+                    "delicious", "relaxed_note2"}, 6, 550},
+    {"sleepy",     {"sleepy", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz"}, 4, 750},
+    {"thinking",   {"thinking", "thinking_tilt", "thinking", "thinking_tilt",
+                    "confused", "thinking_tilt"}, 6, 650},
+    {"surprised",  {"surprised", "shocked", "surprised", "happy"}, 4, 450},
+    {"shocked",    {"shocked", "surprised", "shocked", "confused"}, 4, 450},
+    {"angry",      {"angry", "confused", "angry", "angry"}, 4, 600},
+    {"funny",      {"funny", "silly", "funny", "winking"}, 4, 500},
+    {"silly",      {"silly", "funny", "winking", "silly"}, 4, 500},
+    {"cool",       {"cool", "winking", "cool", "confident"}, 4, 650},
+    {"confident",  {"confident", "cool", "confident", "happy"}, 4, 650},
+    {"embarrassed",{"embarrassed", "kissy", "embarrassed", "winking"}, 4, 600},
+    {"kissy",      {"kissy", "loving", "kissy", "winking"}, 4, 550},
+    {"delicious",  {"delicious", "relaxed", "delicious", "happy"}, 4, 550},
+    {"confused",   {"confused", "thinking", "confused", "surprised"}, 4, 650},
+    {"winking",    {"winking", "happy", "winking", "neutral"}, 4, 550},
+    // Idle: mostly neutral, one blink, then a slow head tilt and back
+    // (8 x 500ms = 4s cycle; repeated neutral entries are the dwell).
+    {"neutral",    {"neutral", "neutral", "neutral", "neutral_blink",
+                    "neutral", "neutral", "neutral_tilt", "neutral_tilt2"}, 8, 500},
+};
+
+void AnimatorTask(void*) {
+    int idx = 0;
+    char current[24] = "";
+    while (true) {
+        // Copy base under no lock: short string, single writer in practice;
+        // a torn read only costs one wrong frame.
+        char base[24];
+        strncpy(base, g_base_emotion, sizeof(base) - 1);
+        base[sizeof(base) - 1] = '\0';
+        if (g_base_changed || strcmp(base, current) != 0) {
+            strncpy(current, base, sizeof(current) - 1);
+            current[sizeof(current) - 1] = '\0';
+            g_base_changed = false;
+            idx = 0;  // server just applied the base frame itself
+        }
+        const FrameSet* set = nullptr;
+        for (const auto& s : kFrameSets) {
+            if (strcmp(s.base, current) == 0) { set = &s; break; }
+        }
+        if (!set) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+        vTaskDelay(pdMS_TO_TICKS(set->period_ms));
+        if (g_base_changed) continue;  // new emotion wins immediately
+        idx = (idx + 1) % set->count;
+        auto* display = Board::GetInstance().GetDisplay();
+        if (!display) continue;
+        g_applying_frame = true;
+        display->SetEmotion(set->frames[idx]);
+        g_applying_frame = false;
+    }
+}
+
+void StartAnimatorOnce() {
+    if (g_animator_started.exchange(true)) return;
+    // Small stack: only SetEmotion calls.
+    xTaskCreate(AnimatorTask, "hajimi_emotion", 4096, nullptr, 2, nullptr);
+}
+
 void PlaybackTask(void* arg) {
     SongInfo* info = static_cast<SongInfo*>(arg);
     g_playing = true;
@@ -136,6 +247,7 @@ void PlaybackTask(void* arg) {
 
     {
         SetDisplay("播放中", "relaxed", info->name.c_str());
+        OnServerEmotion("relaxed");  // animator cycles relaxed frames (v13)
         auto& audio = Application::GetInstance().GetAudioService();
 
         std::vector<uint8_t> in(4096);
@@ -222,20 +334,28 @@ void PlaybackTask(void* arg) {
                 raw.buffer += raw.consumed;
                 raw.len -= raw.consumed;
             }
-            int64_t now = esp_timer_get_time() / 1000;
-            if (now - last_emotion_ms >= 350) {
-                last_emotion_ms = now;
-                static const char* frames[] = {"relaxed", "delicious", "relaxed", "sleepy"};
-                flip = !flip;
-                SetDisplay(nullptr, frames[(now / 350) % 4], nullptr);
-            }
+            // v13: emotion frames are cycled by AnimatorTask, not here.
+            (void)last_emotion_ms; (void)flip;
         }
     stop:
         esp_audio_simple_dec_close(dec);
     }
 
 done:
-    SetDisplay(nullptr, "neutral", nullptr);
+    // v13: do not leave 播放中/歌名 (or any residual chat text) on the
+    // home page. Only clear status/chat when idle, so an ongoing
+    // 聆听中/说话中 conversation display is never erased.
+    OnServerEmotion("neutral");
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        auto* display = Board::GetInstance().GetDisplay();
+        if (display) {
+            display->SetStatus("待机");
+            display->SetEmotion("neutral");
+            display->SetChatMessage("system", "");
+        }
+    } else {
+        SetDisplay(nullptr, "neutral", nullptr);
+    }
     g_playing = false;
     g_task = nullptr;
     delete info;
@@ -268,7 +388,17 @@ void StopLocalSong() {
 }
 bool IsLocalSongPlaying() { return g_playing.load(); }
 
+void OnServerEmotion(const char* emotion) {
+    if (!emotion || g_applying_frame.load() || IsFrameName(emotion)) return;
+    if (strcmp(g_base_emotion, emotion) == 0) return;
+    strncpy(g_base_emotion, emotion, sizeof(g_base_emotion) - 1);
+    g_base_emotion[sizeof(g_base_emotion) - 1] = '\0';
+    g_base_changed = true;
+    StartAnimatorOnce();
+}
+
 void RegisterMusicTools() {
+    StartAnimatorOnce();  // v13 emotion animator, even before first song
     auto& mcp = McpServer::GetInstance();
     mcp.AddTool("self.music.play_local",
         "播放设备里预装的本地歌曲《陈奕迅 - 圣诞结》。对话优先：只有用户明确要求放歌、播放音乐、听歌时才调用；"

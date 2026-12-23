@@ -208,12 +208,30 @@ if "HAJIMI volume buttons" not in b:
     b = b[:m.end()] + handlers + b[m.end():]
     print("board: volume handlers added")
 
-# K3 # (boot, GPIO14) interrupt/pause: stop music first, then
-# ToggleChatState re-opens listening for the user's next request.
-if "HAJIMI stop music on K3" not in b:
+# K3 # (boot, GPIO14) v13: force stop music + HajimiResetChat().
+# Why not ToggleChatState: stock Toggle in listening state only does
+# CloseAudioChannel() (goes idle, does NOT re-open listening), and in
+# speaking state only AbortSpeaking(). User expects # = interrupt and
+# immediately listen again, incl. recovering a stuck 聆听中 session.
+# OnPressDown (not OnClick) so the press registers immediately even if
+# the user holds the key; HajimiResetChat debounces repeats.
+btn_h = ROOT / "main/boards/common/button.h"
+if btn_h.exists():
+    diag("button.h callbacks", read(btn_h), r"(OnPressDown|OnPressUp|OnClick|OnLongPress)")
+    if "OnPressDown" not in read(btn_h):
+        sys.exit("FATAL: Button::OnPressDown not found; check DIAG above")
+else:
+    print("WARNING: main/boards/common/button.h not found; OnPressDown unverified")
+if "HAJIMI v13 K3" not in b:
+    if "boot_button_.OnClick" not in b:
+        sys.exit("FATAL: boot_button_.OnClick not found in board cc")
+    b = b.replace("boot_button_.OnClick", "boot_button_.OnPressDown", 1)
+    if "app.ToggleChatState();" not in b:
+        sys.exit("FATAL: app.ToggleChatState() not found in board cc")
     b = b.replace("app.ToggleChatState();",
-                  "if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI stop music on K3\n"
-                  "            app.ToggleChatState();", 1)
+                  "if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"
+                  "            app.HajimiResetChat();", 1)
+    print("board: K3 # -> OnPressDown + stop music + HajimiResetChat")
 
 # Tools: drop lamp (GPIO18 is K4, untouched), register music tools.
 if "RegisterMusicTools" not in b:
@@ -225,56 +243,162 @@ if "RegisterMusicTools" not in b:
     print("board: music tools registered, lamp removed")
 write(board_cc, b)
 
-# ------------------------------------------- application.cc voice stop
-# Offline command words (assets index.json) come through the wake-word
-# path with text 停下/停止播放/别放了/关掉音乐. Wake detection must stay
-# on while listening/speaking (stock code only enables it for AFE), and
-# a stop phrase (or the wake word) during local music stops the song
-# immediately instead of relying on cloud ASR hearing over the speaker.
+# ------------------------------------------- application.cc voice stop + v13
+# ROOT CAUSE of stuck 聆听中 (v12 regression, fixed in v13):
+# v12 forced EnableWakeWordDetection(true) in listening/speaking.
+# AudioInputTask feeds mic frames to EITHER the wake-word engine OR the
+# audio processor/encoder, never both (main/audio/README). With custom
+# MultiNet wake forced on during listening, frames go to MultiNet, the
+# server hears nothing, VAD never ends the turn -> stuck 聆听中, and
+# ToggleChatState in listening only closes the channel. Stock code
+# gates wake-in-listening on IsAfeWakeWord()/CONFIG_WAKE_WORD_DETECTION_
+# IN_LISTENING for exactly this reason. v13 restores stock gating:
+# offline stop phrases therefore work in idle/speaking (where stock
+# feeds the wake engine), NOT while listening; K3 # is the reliable
+# stop/reset in every state.
 app_path = ROOT / "main/application.cc"
 app = read(app_path)
-diag("application.cc wake handling", app,
-     r"(HandleWakeWordDetectedEvent|ConfigureWakeWordForListening|EnableWakeWordDetection)")
-if "HAJIMI voice stop" not in app:
+diag("application.cc wake/state handling", app,
+     r"(HandleWakeWordDetectedEvent|EnableWakeWordDetection|EnableVoiceProcessing|"
+     r"GetDefaultListeningMode|IsAudioChannelOpened|CloseAudioChannel|STANDBY)")
+if "HAJIMI v13" not in app:
+    for needed in ("EnableVoiceProcessing", "IsAfeWakeWord",
+                   "GetDefaultListeningMode", "IsAudioChannelOpened"):
+        if needed not in app:
+            sys.exit(f"FATAL: {needed} not found in application.cc; see DIAG above")
     app = app.replace('#include "application.h"',
                       '#include "application.h"\n'
-                      'namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong(); }  // HAJIMI voice stop',
+                      'namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();'
+                      ' void OnServerEmotion(const char*); }  // HAJIMI v13',
                       1)
     anchor = "    auto wake_word = audio_service_.GetLastWakeWord();"
     if anchor not in app:
         sys.exit("FATAL: wake_word anchor not found in application.cc")
     stop_block = anchor + r'''
-    // HAJIMI voice stop: offline stop phrases stop local music at once.
+    // HAJIMI v13 voice stop: offline stop phrases stop local music.
     const bool hajimi_stop_phrase =
         wake_word.find("停") != std::string::npos ||
         wake_word.find("别放") != std::string::npos ||
-        wake_word.find("关掉音乐") != std::string::npos;
+        wake_word.find("关掉音乐") != std::string::npos ||
+        wake_word.find("不要放") != std::string::npos;
     if (hajimi_stop_phrase || hajimi::IsLocalSongPlaying()) {
         if (hajimi::IsLocalSongPlaying()) {
             hajimi::StopLocalSong();
-            AbortSpeaking(kAbortReasonWakeWordDetected);
-            while (audio_service_.PopPacketFromSendQueue())
-                ;
             if (hajimi_stop_phrase) {
-                play_popup_on_listening_ = true;
-                SetListeningMode(GetDefaultListeningMode());
+                HajimiResetChat();  // abort + reopen listening, debounced
                 return;
             }
             // Wake word during music: song stopped, fall through to invoke.
         } else if (hajimi_stop_phrase) {
-            audio_service_.EnableWakeWordDetection(true);
+            // 停下 with nothing playing: do not start a chat. Re-arm the
+            // wake engine only in idle (standby); never in listening,
+            // where it would steal mic frames from the encoder.
+            if (device_state_ == kDeviceStateIdle) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
             return;
         }
     }'''
     app = app.replace(anchor, stop_block, 1)
-    # Keep offline command detection alive in listening/speaking states.
-    app = app.replace("audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());",
-                      "audio_service_.EnableWakeWordDetection(true);  // HAJIMI voice stop")
-    app = re.sub(r"#ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING.*?#endif",
-                 "audio_service_.EnableWakeWordDetection(true);  // HAJIMI voice stop",
-                 app, count=1, flags=re.S)
+    # NOTE v13: stock EnableWakeWordDetection(IsAfeWakeWord()) and the
+    # CONFIG_WAKE_WORD_DETECTION_IN_LISTENING block are left untouched.
+    # Home-page residual text (e.g. server-sent 下一首/暂停 sentences or
+    # our 播放中/歌名): clear chat text whenever status returns to
+    # standby, so idle home shows only status + emotion.
+    app, n_clear = re.subn(
+        r"(\w+)->SetStatus\(Lang::Strings::STANDBY\);",
+        r"\1->SetStatus(Lang::Strings::STANDBY);"
+        r" \1->SetChatMessage(\"system\", \"\");  // HAJIMI v13 clear residual",
+        app)
+    print(f"application.cc: standby chat-clear inserted x{n_clear}")
+    if n_clear == 0:
+        print("WARNING: STANDBY status line not found; residual chat text "
+              "will only be cleared by music-end/# reset paths")
+    # HajimiResetChat definition appended (member fn, private access OK).
+    app += r'''
+
+// HAJIMI v13: K3 # robust interrupt/reset. Force-stop speaking, repair
+// mic routing (wake engine off unless AFE, voice processing on), drop
+// stale uplink packets and re-issue listen-start on the open channel;
+// if the channel is closed/stuck-connecting, close it and reopen via
+// the stock idle path. Works from listening (stuck 聆听中), speaking,
+// idle and connecting. Music is stopped by the board handler first.
+void Application::HajimiResetChat() {
+    static TickType_t last_tick = 0;
+    TickType_t now = xTaskGetTickCount();
+    if (now - last_tick < pdMS_TO_TICKS(500)) return;  // debounce
+    last_tick = now;
+    Schedule([this]() {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) display->ShowNotification("重新聆听");
+        if (device_state_ == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            while (audio_service_.PopPacketFromSendQueue())
+                ;
+            // Repair routing even if state does not change (same-state
+            // SetListeningMode may not re-run HandleStateChangedEvent).
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            audio_service_.EnableVoiceProcessing(true);
+            play_popup_on_listening_ = true;
+            SetListeningMode(GetDefaultListeningMode());
+            return;
+        }
+        if (device_state_ == kDeviceStateIdle || !protocol_) {
+            ToggleChatState();
+            return;
+        }
+        // Connecting/activating with no open channel: tear down, give
+        // the close callback a moment, then reopen from idle.
+        if (protocol_) protocol_->CloseAudioChannel();
+        Schedule([this]() {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (device_state_ != kDeviceStateIdle) {
+                SetDeviceState(kDeviceStateIdle);
+            }
+            ToggleChatState();
+        });
+    });
+}
+'''
     write(app_path, app)
-    print("application.cc: voice stop + wake-in-listening enabled")
+    print("application.cc: v13 voice stop (stock wake gating) + HajimiResetChat")
+
+# application.h: declare HajimiResetChat next to ToggleChatState.
+apph_path = ROOT / "main/application.h"
+apph = read(apph_path)
+diag("application.h chat methods", apph, r"(ToggleChatState|StartListening|GetDeviceState)")
+if "HajimiResetChat" not in apph:
+    if "void ToggleChatState();" not in apph:
+        sys.exit("FATAL: ToggleChatState decl not found in application.h")
+    apph = apph.replace("void ToggleChatState();",
+                        "void ToggleChatState();\n    void HajimiResetChat();  // HAJIMI v13",
+                        1)
+    write(apph_path, apph)
+    print("application.h: HajimiResetChat declared")
+
+# ------------------------------------------- display emotion notify (v13)
+# Notify the animator whenever stock/server code sets a base emotion.
+lcd_path = ROOT / "main/display/lcd_display.cc"
+if lcd_path.exists():
+    lcd = read(lcd_path)
+    diag("lcd_display.cc SetEmotion", lcd, r"SetEmotion\(const char\*")
+    if "HAJIMI v13 emotion" not in lcd:
+        m = re.search(r"((?:bool|void)\s+\w+::SetEmotion\(const char\* emotion\)\s*\{)", lcd)
+        if not m:
+            sys.exit("FATAL: LcdDisplay::SetEmotion definition not found; see DIAG")
+        lcd = ('namespace hajimi { void OnServerEmotion(const char*); }'
+               '  // HAJIMI v13 emotion\n') + lcd
+        lcd = lcd.replace(m.group(1),
+                          m.group(1) + "\n    hajimi::OnServerEmotion(emotion);"
+                                       "  // HAJIMI v13 emotion",
+                          1)
+        write(lcd_path, lcd)
+        print("lcd_display.cc: emotion notify inserted")
+else:
+    print("WARNING: main/display/lcd_display.cc not found; emotion animator "
+          "will only follow music/neutral, not server emotions")
 
 # ------------------------------------------------------------- CMake check
 cmake = read(ROOT / "main/CMakeLists.txt")

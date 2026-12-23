@@ -6,5 +6,13 @@ bool PlayLocalSong(std::string* msg);
 void StopLocalSong();
 bool IsLocalSongPlaying();
 // Registers self.music.play_local / self.music.stop_local. Call from InitializeTools().
+// Also starts the multi-frame emotion animator task (v13).
 void RegisterMusicTools();
+// v13: called (via patch.py) from LcdDisplay::SetEmotion whenever the
+// server/stock code sets a base emotion. The animator then cycles the
+// extra Konan frames for that emotion (happy -> happy_wave/happy_shake,
+// sad -> sad_rain/melancholy, ...) until the next base emotion arrives.
+// Frame names themselves are ignored here so the animator never feeds
+// back into itself.
+void OnServerEmotion(const char* emotion);
 }  // namespace hajimi

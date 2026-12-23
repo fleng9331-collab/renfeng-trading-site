@@ -13,12 +13,34 @@ it is flashed locally to Flash `0xC00000` (assets partition + 0x400000).
 - `pack_song.py` — pack MP3 into `song-slot.bin` (flash at 0xC00000).
 
 ## What it does
-- Buttons (v12, 2026-12-23): K1↑/GPIO10 = volume+, K2↓/GPIO13 =
-  volume-, K3#/GPIO14 = BOOT interrupt/pause (stops music, then
-  ToggleChatState re-opens listening), K4*/GPIO18 = untouched, no
-  function. Click only, **no mute**. Stock LCD board had boot button
-  only, so volume members/handlers are added. LampController removed
-  because GPIO18 was LAMP_GPIO (K4 must stay unused).
+- Buttons (v13, 2026-12-23): K1↑/GPIO10 = volume+, K2↓/GPIO13 =
+  volume-, K3#/GPIO14 = force stop music + `HajimiResetChat()`
+  (OnPressDown, 500ms debounce, shows 重新聆听; aborts speaking,
+  repairs mic routing, re-issues listen-start, or closes/reopens a
+  stuck channel), K4*/GPIO18 = untouched, no function. **No mute.**
+  Stock `ToggleChatState` is NOT used for #: in listening it only
+  closes the channel (idle), in speaking it only aborts.
+- v13 stuck-聆听中 fix: v12 forced `EnableWakeWordDetection(true)`
+  during listening; AudioInputTask feeds mic to wake engine OR
+  encoder, never both, so the server heard nothing and the turn
+  never ended. Stock wake gating (`IsAfeWakeWord()` /
+  `CONFIG_WAKE_WORD_DETECTION_IN_LISTENING`) is restored untouched.
+  Offline stop phrases now work in idle/speaking only; # is the
+  reliable stop/reset while listening or playing music.
+- Home residual text (server 下一首/暂停 sentences, our 播放中/歌名):
+  chat text is cleared whenever status returns to standby, and at
+  music end when idle. There is no stock 下一首/暂停 UI in this
+  board/firmware; it was residual chat/status text.
+- Emotion animation (v13, assets v5): `LcdDisplay::SetEmotion` notifies
+  `hajimi::OnServerEmotion`; an animator task cycles extra Konan
+  frames per base emotion (neutral→neutral_blink/neutral_tilt/tilt2,
+  greeting→greeting_wave/wave2, happy→happy_wave/wave2+shake/shake2,
+  sad→sad_rain/rain1/rain2→melancholy/1/2, loving→loving_heart/heart2,
+  relaxed→relaxed_note1/note2, sleepy→sleepy_zzz/zzz2,
+  laughing→laughing_shake, thinking→thinking_tilt, 320-750ms).
+  Needs v5 assets (45 emotions: 21 standard + 24 animation frames);
+  older assets fall back to neutral. `greeting`/`melancholy` are bases,
+  not frames. A new server emotion resets the cycle immediately.
 - Dialogue priority: `self.music.play_local` tool description forbids
   auto-play on wake/greeting/dialogue start; only explicit play
   requests. Persona must match (console change, not in this patch).
@@ -29,9 +51,9 @@ it is flashed locally to Flash `0xC00000` (assets partition + 0x400000).
   feed 60ms/1440-sample PCM chunks into the AudioService playback queue
   via new `PushPcmToPlaybackQueue` (blocks while full = backpressure,
   queue capacity 2). 3.5s delay (v11) so TTS reply finishes first.
-- Display: status `播放中`, chat message = song name, emotion alternates
-  `relaxed`/`delicious`/`sleepy` cycle every 350ms (headphone Konan), back to
-  `neutral` at end.
+- Display: status `播放中`, chat message = song name, emotion base
+  `relaxed` (animator cycles its frames), back to `neutral` + cleared
+  status/chat at end when idle.
 
 ## Song slot format
 `HAJIMI1` + uint32 LE mp3_len + uint32 LE crc32(mp3) +
