@@ -271,7 +271,8 @@ bool IsLocalSongPlaying() { return g_playing.load(); }
 void RegisterMusicTools() {
     auto& mcp = McpServer::GetInstance();
     mcp.AddTool("self.music.play_local",
-        "播放设备里预装的本地歌曲《陈奕迅 - 圣诞结》。用户要求放歌、播放音乐、听歌时调用此工具，不要说没有音乐功能。",
+        "播放设备里预装的本地歌曲《陈奕迅 - 圣诞结》。对话优先：只有用户明确要求放歌、播放音乐、听歌时才调用；"
+        "开启对话、打招呼、唤醒、闲聊时绝对不要自动调用，不要一开口就放音乐。不要说没有音乐功能。",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
             std::string msg;

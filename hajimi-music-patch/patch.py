@@ -53,11 +53,17 @@ def set_define(s, name, value):
         return pat.sub(rf"\g<1>{value}", s, count=1), True
     return s, False
 
-# K2=GPIO13 interrupt/talk (BOOT), K3=GPIO14 vol+, K4=GPIO18 vol-.
-# NOTE: GPIO18 was LAMP_GPIO in stock config; lamp tool is removed below.
-for name, val in [("BOOT_BUTTON_GPIO", "GPIO_NUM_13"),
-                  ("VOLUME_UP_BUTTON_GPIO", "GPIO_NUM_14"),
-                  ("VOLUME_DOWN_BUTTON_GPIO", "GPIO_NUM_18")]:
+# v12 button map (2026-12-23 user spec):
+#   K1 up-arrow  GPIO10 = volume up
+#   K2 down      GPIO13 = volume down
+#   K3 #         GPIO14 = BOOT/interrupt: stop music, then ToggleChatState
+#                         (pause speaking / re-open listening)
+#   K4 *         GPIO18 = untouched, NO function. Do not assign it.
+# NOTE: GPIO18 was LAMP_GPIO in stock config; lamp tool is removed below
+# so K4 stays electrically/logically unused.
+for name, val in [("BOOT_BUTTON_GPIO", "GPIO_NUM_14"),
+                  ("VOLUME_UP_BUTTON_GPIO", "GPIO_NUM_10"),
+                  ("VOLUME_DOWN_BUTTON_GPIO", "GPIO_NUM_13")]:
     cfg, ok = set_define(cfg, name, val)
     if not ok:
         cfg += f"\n#define {name} {val}  // HAJIMI K button\n"
@@ -179,7 +185,8 @@ else:
 # Volume handlers: click only, NO long-press mute (user decision).
 if "HAJIMI volume buttons" not in b:
     handlers = r'''
-        // HAJIMI volume buttons: K3 vol+, K4 vol-, click only, no mute.
+        // HAJIMI v12 volume buttons: K1/GPIO10 vol+, K2/GPIO13 vol-,
+        // click only, no mute, no music side-effect. K4/GPIO18 untouched.
         volume_up_button_.OnClick([this]() {
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
@@ -188,7 +195,6 @@ if "HAJIMI volume buttons" not in b:
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
         volume_down_button_.OnClick([this]() {
-            if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) volume = 0;
@@ -202,16 +208,17 @@ if "HAJIMI volume buttons" not in b:
     b = b[:m.end()] + handlers + b[m.end():]
     print("board: volume handlers added")
 
-# K2 (boot) also stops music before toggling chat.
-if "HAJIMI stop music on K2" not in b:
+# K3 # (boot, GPIO14) interrupt/pause: stop music first, then
+# ToggleChatState re-opens listening for the user's next request.
+if "HAJIMI stop music on K3" not in b:
     b = b.replace("app.ToggleChatState();",
-                  "if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI stop music on K2\n"
+                  "if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI stop music on K3\n"
                   "            app.ToggleChatState();", 1)
 
-# Tools: drop lamp (GPIO18 now K4), register music tools.
+# Tools: drop lamp (GPIO18 is K4, untouched), register music tools.
 if "RegisterMusicTools" not in b:
     b = re.sub(r"static LampController lamp\(LAMP_GPIO\);",
-               "// LampController removed: GPIO18 is K4 volume-down now.\n"
+               "// LampController removed: GPIO18 is K4 (*), left untouched in v12.\n"
                "        hajimi::RegisterMusicTools();", b, count=1)
     if "RegisterMusicTools" not in b:
         sys.exit("FATAL: LampController line not found; register tools manually")
