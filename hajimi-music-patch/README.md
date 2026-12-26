@@ -10,17 +10,39 @@ it is flashed locally to Flash `0xC00000` (assets partition + 0x400000).
 - `hajimi_music.h/.cc` — copied into the board dir by patch.py
   (board sources are globbed, see CMake DIAG in log).
 - `hajimi_game.h/.cc` — v14 game, also copied by patch.py.
+- `hajimi_apps.h/.cc` — v15 * long-press menu apps, also copied by patch.py.
 - `workflow-snippet.yml` — steps to insert into hajimi-st7735.yml.
 - `pack_song.py` — pack MP3 into `song-slot.bin` (flash at 0xC00000).
 
 ## What it does
-- Buttons (v14, 2026-12-26; dialogue behaviour = v13): dialogue mode
-  K1↑/GPIO10 = volume+, K2↓/GPIO13 = volume- (OnPressDown), K3#/GPIO14
-  = force stop music + `HajimiResetChat()` (OnPressDown, 500ms
-  debounce, shows 重新聆听), K4*/GPIO18 = enter game. **No mute.**
+- Buttons (v15, 2026-12-26; dialogue behaviour = v13/v14): dialogue
+  mode K1↑/GPIO10 = volume+, K2↓/GPIO13 = volume- (OnPressDown),
+  K3#/GPIO14 = force stop music + `HajimiResetChat()` (OnPressDown,
+  500ms debounce, shows 重新聆听), K4*/GPIO18 short press = honey
+  game (OnClick), long press 600ms = app menu. **No mute.**
+- Menu apps (v15): menu ↑↓ select, # confirm, * back to dialogue.
+  Items: 接蜂蜜 (honey game), 番茄钟 (25/5 pomodoro, ↑↓ 5-60min in
+  5min steps when paused, # start/pause, popup sound + flash at phase
+  change, auto-cycles), 时钟天气 (big HH:MM from synced system time,
+  date/weekday, Jiujiang weather via Open-Meteo HTTPS in a side task,
+  cached 30min, failure shows 天气暂无 and never blocks), 节拍器
+  (40-200 BPM, ↑↓ adjust with hold-repeat, # start/stop, dot+cat nod
+  per beat, synthesized PCM click through the song playback queue,
+  accent on beat 1), 骰子抽签 (↑↓ switch dice/lots, # roll/draw with
+  animation), 打地鼠 (3x3, 30s, ↑↓ move selection cyclically, # whack,
+  +10 per hit, mole speeds up with score, # restart), 喝水提醒
+  (# toggles, NVS-persisted via Settings "hajimi"/water_on, default
+  off; when on, every 45min pops only while idle and not in game/apps,
+  re-notices every 20s, # = drank (+45min), ↑ = snooze 10min, auto
+  snooze after 10min unacked). All app modes share the v14 gating:
+  enter stops song/conversation, wake word off + gated, animator
+  paused, ↑↓# never touch volume/reset; exit deletes the overlay,
+  restores neutral + cleared text, wake word back on. `v15` mark on
+  menu/game HUD. Pairs with cat assets v7 (big round face, 45 frames,
+  same names); v6 assets remain flashable.
 - Game 《哈基米接蜂蜜》 (v14): * enters (stops song, aborts speaking/
   listening, closes channel, wake word off + gated in the wake
-  handler, animator paused, `v14` mark on HUD) and exits (overlay
+  handler, animator paused, `v15` mark on HUD) and exits (overlay
   deleted, neutral emotion + cleared status/chat, wake word back on).
   Orange cat catches honey jars +10 / fish +20, missing honey costs
   1 of 3 lives, fall speed and spawn rate rise with score. Game keys:

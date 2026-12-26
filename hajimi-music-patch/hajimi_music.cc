@@ -5,6 +5,7 @@
 // The song is flashed locally; it is never part of the firmware build.
 #include "hajimi_music.h"
 #include "hajimi_game.h"  // v14 game gating
+#include "hajimi_apps.h"  // v15 apps gating
 
 #include <algorithm>
 #include <atomic>
@@ -208,7 +209,7 @@ void AnimatorTask(void*) {
         }
         if (!set) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
         vTaskDelay(pdMS_TO_TICKS(set->period_ms));
-        if (IsGameActive()) continue;  // v14: game owns the screen
+        if (IsGameActive() || IsAppsActive()) continue;  // v14/v15: overlay owns screen
         if (g_base_changed) continue;  // new emotion wins immediately
         idx = (idx + 1) % set->count;
         auto* display = Board::GetInstance().GetDisplay();
@@ -367,7 +368,7 @@ done:
 }  // namespace
 
 bool PlayLocalSong(std::string* msg) {
-    if (IsGameActive()) { *msg = "game active"; return false; }  // v14
+    if (IsGameActive() || IsAppsActive()) { *msg = "game/app active"; return false; }  // v14/v15
     if (g_playing) { *msg = "already playing"; return true; }
     auto* info = new SongInfo();
     std::string err;
@@ -392,7 +393,7 @@ void StopLocalSong() {
 bool IsLocalSongPlaying() { return g_playing.load(); }
 
 void OnServerEmotion(const char* emotion) {
-    if (IsGameActive()) return;  // v14: animator paused during game
+    if (IsGameActive() || IsAppsActive()) return;  // v14/v15 animator paused
     if (!emotion || g_applying_frame.load() || IsFrameName(emotion)) return;
     if (strcmp(g_base_emotion, emotion) == 0) return;
     strncpy(g_base_emotion, emotion, sizeof(g_base_emotion) - 1);

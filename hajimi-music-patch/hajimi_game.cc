@@ -297,7 +297,7 @@ void BuildUiLocked() {
 
     g_score_label = Label(g_root, "分数 0", 4, 2, 0x3E2618);
     g_lives_label = Label(g_root, "命 3", 92, 2, 0xD93A3A);
-    Label(g_root, "v14", 58, 2, 0xB0A090);  // version mark
+    Label(g_root, "v15", 58, 2, 0xB0A090);  // version mark
     Box(g_root, 0, kGroundY + 4, kW, 3, 0xE8C890, 0);  // ground
 
     g_cat = BuildCat(g_root);
@@ -335,7 +335,7 @@ void EnterGame() {
     }
     // Abort speaking/listening, close channel, wake word off (patch.py).
     Application::GetInstance().HajimiSetGameMode(true);
-    ESP_LOGI(TAG, "game entered (v14)");
+    ESP_LOGI(TAG, "game entered (v15)");
 }
 
 void ExitGame() {

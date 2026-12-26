@@ -158,16 +158,18 @@ b = read(board_cc)
 diag("board buttons/tools", b, r"(Button |InitializeButtons|InitializeTools|LampController|boot_button_)")
 
 for f in ("hajimi_music.h", "hajimi_music.cc",
-          "hajimi_game.h", "hajimi_game.cc"):  # v14 game
+          "hajimi_game.h", "hajimi_game.cc",  # v14 game
+          "hajimi_apps.h", "hajimi_apps.cc"):  # v15 menu apps
     shutil.copy(PATCH_DIR / f, BOARD / f)
     print(f"copied {f} -> {BOARD}")
 
 if "hajimi_music.h" not in b:
     b = b.replace('#include "lamp_controller.h"',
                   '#include "lamp_controller.h"\n#include "hajimi_music.h"'
-                  '\n#include "hajimi_game.h"', 1)
+                  '\n#include "hajimi_game.h"\n#include "hajimi_apps.h"', 1)
     if "hajimi_music.h" not in b:
-        b = '#include "hajimi_music.h"\n#include "hajimi_game.h"\n' + b
+        b = ('#include "hajimi_music.h"\n#include "hajimi_game.h"'
+             '\n#include "hajimi_apps.h"\n') + b
 
 # Volume button members + constructor init (stock LCD board has boot only).
 if "volume_up_button_" not in b:
@@ -180,45 +182,65 @@ if "volume_up_button_" not in b:
                "boot_button_(BOOT_BUTTON_GPIO),\n"
                "        volume_up_button_(VOLUME_UP_BUTTON_GPIO),\n"
                "        volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),\n"
-               "        star_button_(LAMP_GPIO)",
+               "        star_button_(LAMP_GPIO, false, 600)",  # v15: 600ms long press = menu
                b, count=1)
     print("board: volume button members added")
 else:
     print("board: volume buttons already present upstream")
 
 # Volume handlers: click only, NO long-press mute (user decision).
-if "HAJIMI v14 buttons" not in b:
+if "HAJIMI v15 buttons" not in b:
     handlers = r'''
-        // HAJIMI v14 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
+        // HAJIMI v15 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
         // (press-down, no mute), K3#/GPIO14 stop+re-listen (below),
-        // K4*/GPIO18 toggle game. Game: up=left, down=right (held),
-        // #=start/pause/restart, *=exit. Game keys never touch volume
-        // or HajimiResetChat (game_active gate in every handler).
+        // K4*/GPIO18 short = honey game (v14), long 600ms = app menu.
+        // Game: up=left, down=right (held), #=start/pause/restart,
+        // *=exit. Apps: up/down/#/* routed to hajimi_apps. App/game
+        // keys never touch volume or HajimiResetChat. While a water
+        // reminder is pending in dialogue, # = drank, up = snooze.
+        hajimi::AppsInit();  // background water-reminder task + NVS
         volume_up_button_.OnPressDown([this]() {
             if (hajimi::IsGameActive()) { hajimi::GameMoveKey(true, true); return; }
+            if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(true, true); return; }
+            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(false); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
             if (volume > 100) volume = 100;
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
-        volume_up_button_.OnPressUp([]() { hajimi::GameMoveKey(true, false); });
+        volume_up_button_.OnPressUp([]() {
+            hajimi::GameMoveKey(true, false);
+            hajimi::AppsMoveKey(true, false);
+        });
         volume_down_button_.OnPressDown([this]() {
             if (hajimi::IsGameActive()) { hajimi::GameMoveKey(false, true); return; }
+            if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(false, true); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) volume = 0;
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
-        volume_down_button_.OnPressUp([]() { hajimi::GameMoveKey(false, false); });
-        star_button_.OnPressDown([]() { hajimi::ToggleGame(); });
+        volume_down_button_.OnPressUp([]() {
+            hajimi::GameMoveKey(false, false);
+            hajimi::AppsMoveKey(false, false);
+        });
+        star_button_.OnClick([]() {
+            if (hajimi::IsAppsActive()) { hajimi::AppsStarKey(); return; }
+            hajimi::ToggleGame();
+        });
+        star_button_.OnLongPress([]() {
+            if (!hajimi::IsGameActive() && !hajimi::IsAppsActive()) {
+                hajimi::OpenMenu();
+            }
+        });
 '''
     m = re.search(r"(void InitializeButtons\(\) \{)", b)
     if not m:
         sys.exit("FATAL: InitializeButtons not found in board cc")
     b = b[:m.end()] + handlers + b[m.end():]
-    print("board: v14 button handlers added (volume/game/star)")
+    print("board: v15 button handlers added (volume/game/apps/star)")
 
 # K3 # (boot, GPIO14) v13: force stop music + HajimiResetChat().
 # Why not ToggleChatState: stock Toggle in listening state only does
@@ -242,6 +264,8 @@ if "HAJIMI v13 K3" not in b:
         sys.exit("FATAL: app.ToggleChatState() not found in board cc")
     b = b.replace("app.ToggleChatState();",
                   "if (hajimi::IsGameActive()) { hajimi::GamePrimaryKey(); return; }  // HAJIMI v14 # in game\n"
+                  "            if (hajimi::IsAppsActive()) { hajimi::AppsPrimaryKey(); return; }  // HAJIMI v15 # in apps\n"
+                  "            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(true); return; }  // v15 water\n"
                   "            if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"
                   "            app.HajimiResetChat();", 1)
     print("board: K3 # -> OnPressDown + stop music + HajimiResetChat")
@@ -391,14 +415,14 @@ if "HAJIMI v14 game" not in app:
     app = app.replace(
         "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();",
         "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();"
-        " bool IsGameActive();", 1)
+        " bool IsGameActive(); bool IsAppsActive();", 1)
     wake_anchor = "void Application::HandleWakeWordDetectedEvent() {"
     if wake_anchor not in app:
         sys.exit("FATAL: HandleWakeWordDetectedEvent not found; see DIAG above")
     app = app.replace(
         wake_anchor,
-        wake_anchor + "\n    if (hajimi::IsGameActive()) return;"
-        "  // HAJIMI v14 game: wake word ignored, re-enabled on exit", 1)
+        wake_anchor + "\n    if (hajimi::IsGameActive() || hajimi::IsAppsActive()) return;"
+        "  // HAJIMI v14/v15: wake ignored in game/apps, re-enabled on exit", 1)
     app += r"""
 
 // HAJIMI v14 game: enter = stop conversation cleanly (abort speaking,
@@ -469,7 +493,17 @@ else:
           "will only follow music/neutral, not server emotions")
 
 # ------------------------------------------------------------- CMake check
-cmake = read(ROOT / "main/CMakeLists.txt")
+cmake_path = ROOT / "main/CMakeLists.txt"
+cmake = read(cmake_path)
+if "esp_http_client" not in cmake:
+    if "                        esp_netif\n" not in cmake:
+        sys.exit("FATAL: esp_netif PRIV_REQUIRES anchor not found in CMakeLists")
+    cmake = cmake.replace("                        esp_netif\n",
+                          "                        esp_netif\n"
+                          "                        esp_http_client  # HAJIMI v15 weather\n",
+                          1)
+    write(cmake_path, cmake)
+    print("CMakeLists: esp_http_client added to PRIV_REQUIRES")
 diag("CMakeLists board glob", cmake, r"(GLOB|BOARD_TYPE|boards/)")
 if "boards/${BOARD_TYPE}" not in cmake and 'boards/${BOARD_TYPE}' not in cmake:
     print("WARNING: board source glob not confirmed; hajimi_music.cc may not compile. "
