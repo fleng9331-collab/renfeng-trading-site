@@ -157,56 +157,68 @@ board_cc = BOARD / "compact_wifi_board_lcd.cc"
 b = read(board_cc)
 diag("board buttons/tools", b, r"(Button |InitializeButtons|InitializeTools|LampController|boot_button_)")
 
-for f in ("hajimi_music.h", "hajimi_music.cc"):
+for f in ("hajimi_music.h", "hajimi_music.cc",
+          "hajimi_game.h", "hajimi_game.cc"):  # v14 game
     shutil.copy(PATCH_DIR / f, BOARD / f)
     print(f"copied {f} -> {BOARD}")
 
 if "hajimi_music.h" not in b:
     b = b.replace('#include "lamp_controller.h"',
-                  '#include "lamp_controller.h"\n#include "hajimi_music.h"', 1)
+                  '#include "lamp_controller.h"\n#include "hajimi_music.h"'
+                  '\n#include "hajimi_game.h"', 1)
     if "hajimi_music.h" not in b:
-        b = '#include "hajimi_music.h"\n' + b
+        b = '#include "hajimi_music.h"\n#include "hajimi_game.h"\n' + b
 
 # Volume button members + constructor init (stock LCD board has boot only).
 if "volume_up_button_" not in b:
     b = b.replace("    Button boot_button_;",
                   "    Button boot_button_;\n"
                   "    Button volume_up_button_;\n"
-                  "    Button volume_down_button_;", 1)
+                  "    Button volume_down_button_;\n"
+                  "    Button star_button_;  // HAJIMI v14 * game key", 1)
     b = re.sub(r"boot_button_\(BOOT_BUTTON_GPIO\)",
                "boot_button_(BOOT_BUTTON_GPIO),\n"
                "        volume_up_button_(VOLUME_UP_BUTTON_GPIO),\n"
-               "        volume_down_button_(VOLUME_DOWN_BUTTON_GPIO)",
+               "        volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),\n"
+               "        star_button_(LAMP_GPIO)",
                b, count=1)
     print("board: volume button members added")
 else:
     print("board: volume buttons already present upstream")
 
 # Volume handlers: click only, NO long-press mute (user decision).
-if "HAJIMI volume buttons" not in b:
+if "HAJIMI v14 buttons" not in b:
     handlers = r'''
-        // HAJIMI v12 volume buttons: K1/GPIO10 vol+, K2/GPIO13 vol-,
-        // click only, no mute, no music side-effect. K4/GPIO18 untouched.
-        volume_up_button_.OnClick([this]() {
+        // HAJIMI v14 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
+        // (press-down, no mute), K3#/GPIO14 stop+re-listen (below),
+        // K4*/GPIO18 toggle game. Game: up=left, down=right (held),
+        // #=start/pause/restart, *=exit. Game keys never touch volume
+        // or HajimiResetChat (game_active gate in every handler).
+        volume_up_button_.OnPressDown([this]() {
+            if (hajimi::IsGameActive()) { hajimi::GameMoveKey(true, true); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
             if (volume > 100) volume = 100;
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
-        volume_down_button_.OnClick([this]() {
+        volume_up_button_.OnPressUp([]() { hajimi::GameMoveKey(true, false); });
+        volume_down_button_.OnPressDown([this]() {
+            if (hajimi::IsGameActive()) { hajimi::GameMoveKey(false, true); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) volume = 0;
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
+        volume_down_button_.OnPressUp([]() { hajimi::GameMoveKey(false, false); });
+        star_button_.OnPressDown([]() { hajimi::ToggleGame(); });
 '''
     m = re.search(r"(void InitializeButtons\(\) \{)", b)
     if not m:
         sys.exit("FATAL: InitializeButtons not found in board cc")
     b = b[:m.end()] + handlers + b[m.end():]
-    print("board: volume handlers added")
+    print("board: v14 button handlers added (volume/game/star)")
 
 # K3 # (boot, GPIO14) v13: force stop music + HajimiResetChat().
 # Why not ToggleChatState: stock Toggle in listening state only does
@@ -229,7 +241,8 @@ if "HAJIMI v13 K3" not in b:
     if "app.ToggleChatState();" not in b:
         sys.exit("FATAL: app.ToggleChatState() not found in board cc")
     b = b.replace("app.ToggleChatState();",
-                  "if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"
+                  "if (hajimi::IsGameActive()) { hajimi::GamePrimaryKey(); return; }  // HAJIMI v14 # in game\n"
+                  "            if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"
                   "            app.HajimiResetChat();", 1)
     print("board: K3 # -> OnPressDown + stop music + HajimiResetChat")
 
@@ -365,6 +378,58 @@ void Application::HajimiResetChat() {
     write(app_path, app)
     print("application.cc: v13 voice stop (stock wake gating) + HajimiResetChat")
 
+
+# ------------------------------------------- application.cc game mode (v14)
+# Enter game: abort speaking, close the audio channel, go idle, wake
+# word OFF (also gated in the wake handler, since the idle state-change
+# handler re-enables wake asynchronously). Exit: wake word back on so
+# 你好哈基米 works again; display restore is done by hajimi_game.cc.
+diag("application.cc game-mode APIs", app,
+     r"(HajimiSetGameMode|HandleWakeWordDetectedEvent|AbortSpeaking|"
+     r"EnableWakeWordDetection|CloseAudioChannel)")
+if "HAJIMI v14 game" not in app:
+    app = app.replace(
+        "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();",
+        "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();"
+        " bool IsGameActive();", 1)
+    wake_anchor = "void Application::HandleWakeWordDetectedEvent() {"
+    if wake_anchor not in app:
+        sys.exit("FATAL: HandleWakeWordDetectedEvent not found; see DIAG above")
+    app = app.replace(
+        wake_anchor,
+        wake_anchor + "\n    if (hajimi::IsGameActive()) return;"
+        "  // HAJIMI v14 game: wake word ignored, re-enabled on exit", 1)
+    app += r"""
+
+// HAJIMI v14 game: enter = stop conversation cleanly (abort speaking,
+// close channel, idle, wake off); exit = wake word back on in idle.
+void Application::HajimiSetGameMode(bool enter) {
+    Schedule([this, enter]() {
+        if (enter) {
+            if (GetDeviceState() == kDeviceStateSpeaking) {
+                AbortSpeaking(kAbortReasonNone);
+            }
+            if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                protocol_->CloseAudioChannel();
+            }
+            auto state = GetDeviceState();
+            if (state != kDeviceStateIdle &&
+                state != kDeviceStateStarting &&
+                state != kDeviceStateWifiConfiguring) {
+                SetDeviceState(kDeviceStateIdle);
+            }
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+        } else if (GetDeviceState() == kDeviceStateIdle) {
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(true);
+        }
+    });
+}
+"""
+    write(app_path, app)
+    print("application.cc: v14 HajimiSetGameMode + wake gate")
+
 # application.h: declare HajimiResetChat next to ToggleChatState.
 apph_path = ROOT / "main/application.h"
 apph = read(apph_path)
@@ -373,10 +438,11 @@ if "HajimiResetChat" not in apph:
     if "void ToggleChatState();" not in apph:
         sys.exit("FATAL: ToggleChatState decl not found in application.h")
     apph = apph.replace("void ToggleChatState();",
-                        "void ToggleChatState();\n    void HajimiResetChat();  // HAJIMI v13",
+                        "void ToggleChatState();\n    void HajimiResetChat();  // HAJIMI v13\n"
+                        "    void HajimiSetGameMode(bool enter);  // HAJIMI v14 game",
                         1)
     write(apph_path, apph)
-    print("application.h: HajimiResetChat declared")
+    print("application.h: HajimiResetChat + HajimiSetGameMode declared")
 
 # ------------------------------------------- display emotion notify (v13)
 # Notify the animator whenever stock/server code sets a base emotion.
@@ -384,6 +450,8 @@ lcd_path = ROOT / "main/display/lcd_display.cc"
 if lcd_path.exists():
     lcd = read(lcd_path)
     diag("lcd_display.cc SetEmotion", lcd, r"SetEmotion\(const char\*")
+    diag("lcd_display.cc LVGL lock (game drawing)", lcd,
+         r"(lvgl_port_lock|lvgl_port_unlock|DisplayLockGuard)")
     if "HAJIMI v13 emotion" not in lcd:
         m = re.search(r"((?:bool|void)\s+\w+::SetEmotion\(const char\* emotion\)\s*\{)", lcd)
         if not m:

@@ -9,15 +9,28 @@ it is flashed locally to Flash `0xC00000` (assets partition + 0x400000).
   blocks for every uncertain upstream API before patching.
 - `hajimi_music.h/.cc` — copied into the board dir by patch.py
   (board sources are globbed, see CMake DIAG in log).
+- `hajimi_game.h/.cc` — v14 game, also copied by patch.py.
 - `workflow-snippet.yml` — steps to insert into hajimi-st7735.yml.
 - `pack_song.py` — pack MP3 into `song-slot.bin` (flash at 0xC00000).
 
 ## What it does
-- Buttons (v13, 2026-12-23): K1↑/GPIO10 = volume+, K2↓/GPIO13 =
-  volume-, K3#/GPIO14 = force stop music + `HajimiResetChat()`
-  (OnPressDown, 500ms debounce, shows 重新聆听; aborts speaking,
-  repairs mic routing, re-issues listen-start, or closes/reopens a
-  stuck channel), K4*/GPIO18 = untouched, no function. **No mute.**
+- Buttons (v14, 2026-12-26; dialogue behaviour = v13): dialogue mode
+  K1↑/GPIO10 = volume+, K2↓/GPIO13 = volume- (OnPressDown), K3#/GPIO14
+  = force stop music + `HajimiResetChat()` (OnPressDown, 500ms
+  debounce, shows 重新聆听), K4*/GPIO18 = enter game. **No mute.**
+- Game 《哈基米接蜂蜜》 (v14): * enters (stops song, aborts speaking/
+  listening, closes channel, wake word off + gated in the wake
+  handler, animator paused, `v14` mark on HUD) and exits (overlay
+  deleted, neutral emotion + cleared status/chat, wake word back on).
+  Orange cat catches honey jars +10 / fish +20, missing honey costs
+  1 of 3 lives, fall speed and spawn rate rise with score. Game keys:
+  ↑ hold = left, ↓ hold = right, # = start/pause/restart after game
+  over, * = exit. Game-mode ↑↓ never change volume and # never calls
+  `HajimiResetChat` (game_active gate in every handler). Drawing runs
+  in a dedicated 40ms task under `DisplayLockGuard`
+  (= `lvgl_port_lock`, same lock as stock display calls); button
+  callbacks only set atomics. Cat/jar/fish are LVGL shapes, no assets
+  dependency. Pairs with cat assets v6 (45 frames, same names as v5).
   Stock `ToggleChatState` is NOT used for #: in listening it only
   closes the channel (idle), in speaking it only aborts.
 - v13 stuck-聆听中 fix: v12 forced `EnableWakeWordDetection(true)`
