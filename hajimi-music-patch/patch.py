@@ -553,15 +553,15 @@ if lcd_path.exists():
                 lv_obj_set_style_border_width(emoji_box, 0, 0);
                 lv_obj_set_style_pad_all(emoji_box, 0, 0);
                 lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_SCROLLABLE);
-                lv_obj_set_size(emoji_box, 112, 112);
-                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 16);
+                lv_obj_set_size(emoji_box, 124, 124);
+                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 6);
                 lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_invalidate(emoji_box);
             }
         
             if (emoji_image && hajimi_emoji_img_w > 0) {
                 const int32_t scale =
-                    ((112 * 256) / hajimi_emoji_img_w) *
+                    ((124 * 256) / hajimi_emoji_img_w) *
                     hajimi_motion_scale / 1000;
                 lv_image_set_scale(emoji_image, scale);
                 lv_obj_center(emoji_image);
@@ -667,7 +667,7 @@ if lcd_path.exists():
                 if (hajimi_emoji_img_w > 0) {
                     lv_image_set_scale(
                         hajimi_fade_image,
-                        ((112 * 256) / hajimi_emoji_img_w) *
+                        ((124 * 256) / hajimi_emoji_img_w) *
                             hajimi_motion_scale / 1000);
                 }
                 lv_obj_center(hajimi_fade_image);
@@ -695,7 +695,7 @@ if lcd_path.exists():
                                   angle_tenths > 25 ? 25 : angle_tenths;
         }
         void SetTransitionMs(int ms) {
-            hajimi_transition_ms = ms < 80 ? 80 : ms > 2500 ? 2500 : ms;
+            hajimi_transition_ms = ms < 80 ? 80 : ms > 200 ? 200 : ms;  // v26: no long crossfade ghosting
         }
         // Called every ~66ms (15fps) by the animator with
         // interpolated breathing / bob / head-tilt values.
@@ -707,7 +707,7 @@ if lcd_path.exists():
             if (hajimi_original_image && hajimi_emoji_img_w > 0) {
                 lv_image_set_scale(
                     hajimi_original_image,
-                    ((112 * 256) / hajimi_emoji_img_w) *
+                    ((124 * 256) / hajimi_emoji_img_w) *
                         scale_permille / 1000);
                 lv_obj_set_style_transform_translate_y(
                     hajimi_original_image, dy, 0);

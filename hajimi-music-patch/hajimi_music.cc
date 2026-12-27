@@ -262,6 +262,8 @@ void AnimatorTask(void*) {
     int64_t idle_since = esp_timer_get_time() / 1000;
     int64_t wait_since = idle_since;
     int64_t speak_next = 0;
+    int64_t transition_start = -100000;
+    int64_t transition_ms = 1050;
     int64_t nod_until = 0;   // nod+blink after listening ends
     bool was_listening = false;
 
@@ -278,20 +280,25 @@ void AnimatorTask(void*) {
             auto has = [&](const char* k) {
                 return strstr(frame, k) != nullptr;
             };
-            int transition_ms = 1050;
+            int fade_ms = 1050;
             if (has("blink") || strcmp(frame, "neutral_3") == 0 ||
                 strcmp(frame, "neutral_4") == 0 ||
                 strcmp(frame, "neutral_5") == 0 ||
                 strcmp(frame, "greeting_2") == 0 ||
                 strcmp(frame, "neutral_tilt2") == 0)
-                transition_ms = 200;
+                fade_ms = 200;
             else if (has("waiting_") || has("sleepy_zzz"))
-                transition_ms = 1800;
+                fade_ms = 1800;
             else if (has("greeting_wave") ||
                      strcmp(frame, "neutral_2") == 0 ||
                      strcmp(frame, "neutral_tilt") == 0)
-                transition_ms = 1500;
-            SetTransitionMs(transition_ms);
+                fade_ms = 1500;
+            SetTransitionMs(fade_ms > 200 ? 200 : fade_ms);
+            // Motion interpolation runs the full slow duration
+            // (dip/tilt/scale, ease in-out); the bitmap itself
+            // switches near the motion peak with <=0.2s fade.
+            transition_start = esp_timer_get_time() / 1000;
+            transition_ms = fade_ms;
         }
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
@@ -357,6 +364,18 @@ void AnimatorTask(void*) {
                 angle = 10;
             } else if (listening) {
                 angle = 6 + (int)lround(sin(t * 6.2831853 / 4.4) * 3);
+            }
+            // Transition motion: sink + shrink + tilt through
+            // the change, ease in-out, no ghost overlap.
+            {
+                const int64_t elapsed = now - transition_start;
+                if (elapsed >= 0 && elapsed < transition_ms) {
+                    const double u = (double)elapsed / transition_ms;
+                    const double e = sin(u * 3.14159265);
+                    dy += (int)lround(e * 3);
+                    scale -= (int)lround(e * 14);
+                    angle += (int)lround(sin(u * 6.2831853) * 7);
+                }
             }
             if (!IsGameActive() && !IsAppsActive())
                 SetCharacterMotion(dy, scale, angle);
