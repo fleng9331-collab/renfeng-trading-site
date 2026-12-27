@@ -621,7 +621,7 @@ static const EmotionClip clips[] = {
         {
             "neutral", "neutral", "neutral", "neutral",
             "neutral_blink", "neutral", "neutral_2", "neutral_2",
-            "neutral_tilt", "neutral_3", "neutral_4", "neutral_5",
+            "neutral_2", "neutral_2", "neutral_2", "neutral_5",
             "neutral", "neutral", "neutral_blink", "neutral"
         }
     },

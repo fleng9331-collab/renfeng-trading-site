@@ -160,7 +160,7 @@ struct FrameSet { const char* base; const char* frames[16]; int count; int perio
 // emotions / 87 asset frames are retained; idle/listening do not use
 // these sets at all (single waiting animation in AnimatorTask).
 const FrameSet kFrameSets[] = {
-    {"neutral", {"neutral_2", "neutral_2", "neutral_3", "neutral_2", "neutral_2", "neutral_4", "neutral_2", "neutral_5"}, 8, 1200},
+    {"neutral", {"neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_5"}, 8, 1200},
     {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
     {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
     {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_3", "greeting"}, 8, 900},
@@ -188,18 +188,15 @@ const FrameSet kFrameSets[] = {
 // v21 single animator (apps animator is OFF). One waiting animation
 // for idle AND listening; rest animation after 5 min idle; speaking
 // keeps the server emotion, slowed, same-family frames only.
-// Waiting frames (assets, names unchanged): neutral_2 = chin-on-hands
-// wide eyes, neutral_3 = sway left, neutral_4 = sway right,
-// neutral_5 = blink. SetEmotion(name) looks the frame up by name in
-// the assets index, so concrete frame names work directly.
+// Waiting frames: neutral_2 = chin-on-hands wide eyes, basically
+// STATIC (user explicitly rejected any sway/rotation, scaling or
+// breathing); neutral_5 = blink. Rotated frames neutral_3/neutral_4
+// exist in assets but are intentionally never referenced here.
+// SetEmotion(name) looks the frame up by name in the assets index.
 struct TimedFrame { const char* frame; int ms; };
-// Centre dwell totals ~2.4s incl. a 300ms blink; sway ~1.2s each side;
-// blink roughly every 4.8s. Nothing else is shown while waiting.
+// Static chin-on-hands, one 300ms blink every ~4.8s. Nothing else.
 const TimedFrame kWaitCycle[] = {
-    {"neutral_2", 2400}, {"neutral_3", 1200},
-    {"neutral_2", 1050}, {"neutral_5", 300}, {"neutral_2", 1050},
-    {"neutral_4", 1200},
-    {"neutral_2", 1050}, {"neutral_5", 300}, {"neutral_2", 1050},
+    {"neutral_2", 4500}, {"neutral_5", 300},
 };
 // Rest/bored after 5 minutes idle: slow sleepy loop, 2.5-3.5s/frame.
 const TimedFrame kRestCycle[] = {
@@ -296,7 +293,7 @@ void AnimatorTask(void*) {
         if (prev_mode != 0) wait_since = now;
         prev_mode = 0;
         (void)listening;
-        apply(FrameAt(kWaitCycle, 9, now - wait_since));
+        apply(FrameAt(kWaitCycle, 2, now - wait_since));
     }
 }
 
