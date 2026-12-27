@@ -1,5 +1,5 @@
 // hajimi_apps.cc
-// v20 / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v21 / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
@@ -37,8 +37,11 @@
 // 沿用原有动画器配置。
 // 使用 hajimi_music.cc 原动画任务时，将此宏设为 0。
 // 两个动画任务不得同时运行。
+// v21: single animator only -- hajimi_music.cc AnimatorTask owns the
+// home/listening/speaking face. Apps animator stays OFF so HomeTick
+// never fights it for frames (that was the fast expression flicker).
 #ifndef HAJIMI_APPS_ANIMATOR
-#define HAJIMI_APPS_ANIMATOR 1
+#define HAJIMI_APPS_ANIMATOR 0
 #endif
 
 namespace hajimi {
@@ -84,24 +87,29 @@ constexpr uint32_t BROWN    = 0x865138;
 constexpr uint32_t WOOD     = 0xD99253;
 constexpr uint32_t DARK     = 0x26374C;
 
-constexpr uint32_t MET_BG       = 0x101E30;
-constexpr uint32_t MET_PANEL    = 0x192E45;
-constexpr uint32_t MET_EDGE     = 0x38516D;
-constexpr uint32_t MET_STRONG   = 0xFFB875;
-constexpr uint32_t MET_WEAK     = 0x78E1D0;
-constexpr uint32_t MET_TEXT     = 0xF1F6FC;
-constexpr uint32_t MET_MUTED    = 0x9CB4CE;
+// v21 metronome: warm cream / rose / coral / gold, matches pink hair.
+constexpr uint32_t MET_BG       = 0xFFF6EC;  // cream
+constexpr uint32_t MET_PANEL    = 0xFFFDF8;  // near-white cream
+constexpr uint32_t MET_EDGE     = 0xE8A0B4;  // thin rose ring
+constexpr uint32_t MET_STRONG   = 0xF2784B;  // coral (strong beat)
+constexpr uint32_t MET_WEAK     = 0xE9B44C;  // gold (weak beat)
+constexpr uint32_t MET_TEXT     = 0x5B3A29;  // deep brown BPM
+constexpr uint32_t MET_MUTED    = 0xB08968;  // light brown hints
 
 constexpr double PI = 3.14159265358979323846;
 
+// v21 menu order: honey game moved from first slot into the game
+// cluster (after mole, before water); default selection is tomato.
+// Enum order == names[] order == menu index; DrawIcon switches on the
+// enum names, so icons follow automatically.
 enum App {
-    HONEY = 0,
-    TOMATO,
+    TOMATO = 0,
     CLOCK_PAGE,
     WEATHER,
     METRONOME,
     DICE,
     MOLE,
+    HONEY,
     WATER,
     STOPWATCH,
     COUNTDOWN,
@@ -141,8 +149,8 @@ enum Notice {
 };
 
 static const char* const names[ITEM_COUNT] = {
-    "接蜂蜜", "番茄钟", "时钟", "天气",
-    "节拍器", "骰子抽签", "打地鼠", "喝水提醒",
+    "番茄钟", "时钟", "天气", "节拍器",
+    "骰子抽签", "打地鼠", "接蜂蜜", "喝水提醒",
     "秒表", "倒计时", "呼吸放松", "记忆翻牌",
     "贪吃蛇", "敲木鱼", "闹钟", "日历",
     "计数器", "设置"
@@ -873,7 +881,7 @@ static void HomeTick(int64_t now) {
 #if HAJIMI_APPS_ANIMATOR
             animator.Reset();
 #else
-            display->SetEmotion("neutral");
+            display->SetEmotion("neutral_2");  // v21 waiting pose
 #endif
             clear_home = false;
         }
@@ -2647,91 +2655,72 @@ static void DrawPendulum(const Pen& p,
                          int angle_millirad,
                          int beat_index,
                          int pulse) {
+    // v21 warm minimal pendulum in a 90x90 box (raw pixels, q.size=64):
+    // cream disc, thin rose ring, four small beat dots, fine brown rod,
+    // coral/gold bob. No dark panel, no blue glow.
     Pen q{p.layer, p.ox, p.oy, 64};
 
     bool playing = beat_index >= 0;
     bool strong = beat_index == 0;
 
-    uint32_t accent =
-        strong ? MET_STRONG : MET_WEAK;
-
-    if (!playing)
-        accent = MET_MUTED;
+    uint32_t accent = strong ? MET_STRONG : MET_WEAK;
+    if (!playing) accent = 0xD8BBA6;  // idle tan
 
     pulse = Clamp(pulse, 0, 255);
 
-    uint32_t ring =
-        BlendColor(MET_EDGE, accent, playing ? 75 + pulse * 180 / 255 : 0);
+    // Soft halo + thin rose ring + cream face.
+    q.Circle(45, 45, 44, 0xFBE3D3);
+    q.Circle(45, 45, 43, MET_EDGE);
+    q.Circle(45, 45, 41, MET_PANEL);
+    // Faint inner ring for depth (rose tint, 1px).
+    q.Circle(45, 45, 36, 0xF7DCE4);
+    q.Circle(45, 45, 35, MET_PANEL);
 
-    uint32_t field =
-        BlendColor(MET_PANEL, accent, pulse * 22 / 255);
-
-    q.Circle(45, 45, 44, ring);
-    q.Circle(45, 45, 41, field);
-
-    // 四拍指示灯。
+    // Four beat dots near the top; active dot grows, strong = coral.
     for (int i = 0; i < 4; ++i) {
-        int x = 27 + i * 12;
-
+        int x = 30 + i * 10;
         bool selected_beat = playing && i == beat_index;
-
-        uint32_t color = selected_beat
-            ? (i == 0 ? MET_STRONG : MET_WEAK)
-            : 0x405A74;
-
-        int radius = selected_beat ? 4 : 3;
-
-        q.Circle(x, 16, radius, color);
-
-        if (selected_beat && pulse > 160)
-            q.Circle(x, 16, 2, WHITE);
+        if (selected_beat) {
+            uint32_t halo = BlendColor(MET_PANEL, accent,
+                                       90 + pulse * 120 / 255);
+            q.Circle(x, 15, 6, halo);
+            q.Circle(x, 15, strong ? 4 : 3, accent);
+            q.Circle(x - 1, 14, 1, WHITE);
+        } else {
+            q.Circle(x, 15, i == 0 ? 3 : 2, 0xEBC9B8);
+        }
     }
 
-    // 摆锤轨迹刻度。
+    // Fine tick arc (tan dots, endpoints slightly larger).
     for (int i = -6; i <= 6; ++i) {
         double a = i * 0.115;
-
-        int x = 45 + static_cast<int>(
-            std::lround(std::sin(a) * 49.0));
-
-        int y = 28 + static_cast<int>(
-            std::lround(std::cos(a) * 49.0));
-
-        int radius = (i == 0 || i == -6 || i == 6) ? 2 : 1;
-
-        q.Circle(x, y, radius,
-                 i == 0 ? 0x7393AC : 0x4A657E);
+        int x = 45 + static_cast<int>(std::lround(std::sin(a) * 31.0));
+        int y = 30 + static_cast<int>(std::lround(std::cos(a) * 31.0));
+        q.Circle(x, y, (i == -6 || i == 6) ? 2 : 1,
+                 i == 0 ? 0xD9A05B : 0xE8CDB4);
     }
 
-    double angle =
-        static_cast<double>(angle_millirad) / 1000.0;
+    double angle = static_cast<double>(angle_millirad) / 1000.0;
+    int bob_x = 45 + static_cast<int>(std::lround(std::sin(angle) * 38.0));
+    int bob_y = 30 + static_cast<int>(std::lround(std::cos(angle) * 38.0));
 
-    int bob_x = 45 + static_cast<int>(
-        std::lround(std::sin(angle) * 43.0));
+    // Fine brown rod with a pale rose edge line.
+    q.Line(45, 30, bob_x, bob_y, 0xE8A0B4, 3);
+    q.Line(45, 30, bob_x, bob_y, 0x8A5A3B, 2);
 
-    int bob_y = 28 + static_cast<int>(
-        std::lround(std::cos(angle) * 43.0));
+    // Pivot: small brown cap with gold centre.
+    q.Circle(45, 30, 4, 0x8A5A3B);
+    q.Circle(45, 30, 2, MET_WEAK);
 
-    // 金属摆杆。
-    q.Line(45, 28, bob_x, bob_y, 0x0B1828, 6);
-    q.Line(45, 28, bob_x, bob_y, 0xB8CADC, 3);
-
-    // 转轴。
-    q.Circle(45, 28, 6, 0x0D1A2A);
-    q.Circle(45, 28, 5, MET_MUTED);
-    q.Circle(45, 28, 3, MET_PANEL);
-    q.Circle(45, 28, 2, WHITE);
-
-    int bob_radius = 8 + pulse / 128;
-
-    q.Circle(bob_x, bob_y, bob_radius + 1, 0x0D1A2A);
+    // Bob: coral/gold, gentle pulse halo on the beat, soft highlight.
+    if (playing && pulse > 40) {
+        uint32_t halo = BlendColor(MET_PANEL, accent, pulse * 140 / 255);
+        q.Circle(bob_x, bob_y, 11, halo);
+    }
+    int bob_radius = 8 + (strong ? pulse / 170 : pulse / 255);
     q.Circle(bob_x, bob_y, bob_radius, accent);
-
-    q.Circle(bob_x - 2, bob_y - 2,
-             3, BlendColor(accent, WHITE, 155));
-
-    if (playing && pulse > 180)
-        q.Circle(bob_x - 2, bob_y - 2, 2, WHITE);
+    q.Circle(bob_x - 2, bob_y - 3, 3, BlendColor(accent, WHITE, 150));
+    q.Circle(bob_x - 3, bob_y - 4, 1, WHITE);
 }
 
 // -----------------------------------------------------------------------------
@@ -3819,12 +3808,13 @@ static void RenderWeather(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderMetronome() {
+    // v21: cream background, rose/coral/gold pendulum, deep-brown BPM,
+    // light-brown footer. Beat angle/pulse still interpolated from the
+    // beat clock phase every frame; click sounds unchanged.
     ui.box[0].Put(0, 0, 128, 160, MET_BG);
 
     int64_t us = esp_timer_get_time();
-
     int64_t phase = beat.Phase(us);
-
     if (phase < 0) phase = 0;
 
     int beat_index = -1;
@@ -3873,43 +3863,32 @@ static void RenderMetronome() {
     if (!beat.on)
         accent = MET_MUTED;
 
-    // 左右节奏短线。
+    // Small rose side ticks that breathe with the beat (no blue bars).
     for (int i = 0; i < 3; ++i) {
         int base_height = 3 + i * 3;
         int extra = pulse * (i + 2) / 80;
-
         int height = base_height + extra;
         int yy = 46 - height / 2;
-
-        uint32_t color =
-            BlendColor(MET_EDGE, accent, pulse);
-
-        ui.box[1 + i].Put(3 + i * 5,
-                          yy, 3, height, color, 2);
-
-        ui.box[4 + i].Put(122 - i * 5,
-                          yy, 3, height, color, 2);
+        uint32_t color = BlendColor(0xF0D5C2, accent, pulse);
+        ui.box[1 + i].Put(4 + i * 5, yy, 3, height, color, 2);
+        ui.box[4 + i].Put(121 - i * 5, yy, 3, height, color, 2);
     }
 
     char bpm_text[16];
-
     snprintf(bpm_text, sizeof(bpm_text), "%d", beat.bpm);
 
     Number(bpm_text, 96, 4,
            beat.on ? MET_TEXT : MET_MUTED,
            -1, 44);
 
-    ui.text[1].Fit(82, 97, 43, 22,
-                   "BPM", accent);
+    ui.text[1].Fit(82, 97, 43, 22, "BPM", accent);
+    ui.text[2].Fit(83, 116, 42, 19, "4/4", MET_MUTED);
 
-    ui.text[2].Fit(83, 116, 42, 19,
-                   "4/4", MET_MUTED);
-
-    ui.box[16].Put(6, 136, 116, 1, MET_EDGE);
+    ui.box[16].Put(6, 136, 116, 1, 0xF0D5C2);
 
     ui.text[15].Fit(0, 137, 128, 23,
                     beat.on ? "↑↓调速 #停" : "↑↓调速 #启",
-                    MET_TEXT);
+                    MET_MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -4638,7 +4617,7 @@ static void RenderAbout() {
     ui.art[1].Icon(39, 29, 50, SETTINGS_PAGE);
 
     ui.text[1].Put(0, 81, 128, 24,
-                   "版本 v20", BLUE);
+                   "版本 v21", BLUE);
 
     ui.text[2].Put(0, 106, 128, 24,
                    "128x160", INK);
@@ -4925,7 +4904,7 @@ static void FinishExit() {
         animator.Tick(display, "neutral", Now());
 #else
     if (!game && display)
-        display->SetEmotion("neutral");
+        display->SetEmotion("neutral_2");  // v21 waiting pose
 #endif
 
     // 仅通过菜单选择接蜂蜜并确认后进入游戏。

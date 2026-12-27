@@ -193,7 +193,7 @@ if "HAJIMI v15 buttons" not in b:
     handlers = r'''
         // HAJIMI v15 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
         // (press-down, no mute), K3#/GPIO14 stop+re-listen (below),
-        // K4*/GPIO18 short or long 600ms = app menu (v20).
+        // K4*/GPIO18 short or long 600ms = app menu (v21).
         // Game: up=left, down=right (held), #=start/pause/restart,
         // *=exit. Apps: up/down/#/* routed to hajimi_apps. App/game
         // keys never touch volume or HajimiResetChat. While a water
@@ -227,7 +227,8 @@ if "HAJIMI v15 buttons" not in b:
             hajimi::AppsMoveKey(false, false);
         });
         star_button_.OnClick([]() {
-            // HAJIMI v20: short * opens app menu (no longer honey game);
+            // HAJIMI v21: short * opens app menu/workbench; honey game
+            // is only reachable from inside the menu, never by a key;
             // in apps * = back, in game * = exit.
             if (hajimi::IsAppsActive()) { hajimi::AppsStarKey(); return; }
             if (hajimi::IsGameActive()) { hajimi::ToggleGame(); return; }
@@ -494,30 +495,117 @@ if lcd_path.exists():
                           1)
         write(lcd_path, lcd)
         print("lcd_display.cc: emotion notify inserted")
-    # v18 big standby character: stock code shows emotion PNG at natural
-    # size (96x96 = only 75% of 128 width). Scale every emotion frame to
-    # 120px wide on the 128x160 screen (94% width, 75% height, >half the
-    # screen; 4px side margins, head not cropped in either layout --
-    # centred box, or top offset minus 12px overshoot for 96px frames).
-    # Dynamic from header.w so 96 or 112px assets both display at 120.
-    if "HAJIMI v18 big emotion" not in lcd:
+    # v21 two-line chat layout + hint filter (upstream v2.6.0 verified:
+    # default style SetupUI puts emoji_box_ centred and bottom_bar_ at
+    # the bottom with FIXED one-line height unless
+    # CONFIG_USE_MULTILINE_CHAT_MESSAGE, which defaults off -- that is
+    # why line 2 was cut. Character was scaled to 120px over it.)
+    # Fix: with chat text, character shrinks to 98px at the top and
+    # bottom_bar_ becomes a 42px white two-line wrap area in front;
+    # without text the 120px character is centred again. Layout runs
+    # from BOTH SetChatMessage and SetEmotion, so either call order
+    # keeps line 2 visible. Missing anchors are FATAL with DIAG.
+    diag("lcd_display.cc chat layout anchors", lcd,
+         r"(bottom_bar_|chat_message_label_|emoji_box_|SetChatMessage)")
+    if "HAJIMI v21 two-line" not in lcd:
+        tag_anchor = '#define TAG "LcdDisplay"'
+        if tag_anchor not in lcd:
+            sys.exit("FATAL v21: TAG anchor not found in lcd_display.cc; see DIAG above")
+        helper = r"""
+// HAJIMI v21 two-line chat layout + system-hint filter.
+static bool hajimi_has_chat_text = false;
+static int hajimi_emoji_img_w = 0;
+static bool HajimiIsHintText(const char* s) {
+    if (!s || !s[0]) return false;
+    std::string t(s);
+    auto has = [&t](const char* k) { return t.find(k) != std::string::npos; };
+    // Wake-hint template after wake-word substitution, start-chat and
+    // pause/start system prompts. Normal replies never match these.
+    if (has("就能唤醒我") || has("开始对话")) return true;
+    if ((has("请说") || has("说「") || has("说“")) && has("哈基米")) return true;
+    if (has("暂停") && has("开始") && t.size() < 48) return true;
+    if (t == "暂停" || t == "开始" || t == "聆听中..." || t == "聆听中") return true;
+    return false;
+}
+static void HajimiLayoutChat(lv_obj_t* bottom_bar, lv_obj_t* label,
+                             lv_obj_t* emoji_box, lv_obj_t* emoji_image) {
+    if (emoji_image && hajimi_emoji_img_w > 0) {
+        lv_image_set_scale(emoji_image,
+                           (hajimi_has_chat_text ? 98 : 120) * 256 /
+                               hajimi_emoji_img_w);
+    }
+    if (emoji_box) {
+        if (hajimi_has_chat_text) {
+            lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 0);
+        } else {
+            lv_obj_align(emoji_box, LV_ALIGN_CENTER, 0, 0);
+        }
+    }
+    if (bottom_bar && label) {
+        lv_obj_set_size(bottom_bar, LV_HOR_RES, 42);  // two 14px lines + pad
+        lv_obj_set_style_bg_color(bottom_bar, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(bottom_bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(bottom_bar, 2, 0);
+        lv_obj_align(bottom_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_width(label, LV_HOR_RES - 8);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(label, lv_color_hex(0x222222), 0);
+        lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_move_foreground(bottom_bar);
+    }
+}
+"""
+        lcd = lcd.replace(tag_anchor, tag_anchor + "\n" + helper, 1)
+        sig = "void LcdDisplay::SetChatMessage(const char* role, const char* content) {"
+        n_sig = lcd.count(sig)
+        if n_sig != 2:
+            sys.exit(f"FATAL v21: SetChatMessage definitions x{n_sig}, expected 2; see DIAG above")
+        lcd = lcd.replace(sig, sig + '\n    if (HajimiIsHintText(content)) content = "";'
+                                     '  // HAJIMI v21 hint filter')
+        anchor = ("    lv_anim_delete(chat_message_label_, nullptr);\n"
+                  "    lv_label_set_text(chat_message_label_, content);")
+        if anchor not in lcd:
+            sys.exit("FATAL v21: default SetChatMessage anchor not found; see DIAG above")
+        lcd = lcd.replace(anchor,
+            "    hajimi_has_chat_text = content != nullptr && content[0] != '\\0';"
+            "  // HAJIMI v21 two-line\n"
+            "    HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
+            + anchor, 1)
+        anchor = ("    lv_anim_delete(chat_message_label_, nullptr);\n"
+                  '    lv_label_set_text(chat_message_label_, "");')
+        if anchor not in lcd:
+            sys.exit("FATAL v21: RemoveChatMessage anchor not found; see DIAG above")
+        lcd = lcd.replace(anchor,
+            "    hajimi_has_chat_text = false;  // HAJIMI v21 two-line\n"
+            "    HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
+            + anchor, 1)
+        anchor = ("    if (chat_message_label_ != nullptr) {\n"
+                  '        lv_label_set_text(chat_message_label_, "");\n'
+                  "    }\n"
+                  "    if (bottom_bar_ != nullptr) {")
+        if anchor not in lcd:
+            sys.exit("FATAL v21: ClearChatMessages anchor not found; see DIAG above")
+        lcd = lcd.replace(anchor,
+            "    hajimi_has_chat_text = false;  // HAJIMI v21 two-line\n"
+            "    HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
+            + anchor, 1)
+        write(lcd_path, lcd)
+        print("lcd_display.cc: v21 two-line chat layout + hint filter")
+    if "HAJIMI v21 emotion scale" not in lcd:
         anchor = ("        lv_image_set_src(emoji_image_, image->image_dsc());\n"
                   "        emotion_uses_image_ = true;")
-        if anchor in lcd:
-            lcd = lcd.replace(anchor,
-                "        lv_image_set_src(emoji_image_, image->image_dsc());\n"
-                "        { auto hajimi_dsc = image->image_dsc();  // HAJIMI v18 big emotion 120px\n"
-                "          if (hajimi_dsc && hajimi_dsc->header.w > 0)\n"
-                "              lv_image_set_scale(emoji_image_, 120 * 256 / hajimi_dsc->header.w); }\n"
-                "        emotion_uses_image_ = true;", 1)
-            write(lcd_path, lcd)
-            print("lcd_display.cc: emotion scaled to 120px wide (v18)")
-        else:
-            print("WARNING: SetEmotion image anchor not found; emotion "
-                  "stays natural size")
-else:
-    print("WARNING: main/display/lcd_display.cc not found; emotion animator "
-          "will only follow music/neutral, not server emotions")
+        if anchor not in lcd:
+            sys.exit("FATAL v21: SetEmotion image anchor not found; see DIAG above")
+        lcd = lcd.replace(anchor,
+            "        lv_image_set_src(emoji_image_, image->image_dsc());\n"
+            "        { auto hajimi_dsc = image->image_dsc();  // HAJIMI v21 emotion scale\n"
+            "          if (hajimi_dsc && hajimi_dsc->header.w > 0)\n"
+            "              hajimi_emoji_img_w = hajimi_dsc->header.w; }\n"
+            "        HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
+            "        emotion_uses_image_ = true;", 1)
+        write(lcd_path, lcd)
+        print("lcd_display.cc: emotion 120px / 98px with chat text (v21)")
 
 # ------------------------------------------- standby no-text sweep (v18)
 # User request: standby home page shows ONLY the character animation --
@@ -588,14 +676,23 @@ def apply_v18_standby_no_text(root):
         for f in sorted(lang_files):
             text = read(f)
             orig = text
-            text, n1 = re.subn(r'("STANDBY"\s*:\s*)"[^"]*"', r'\1""', text)
-            text, n2 = re.subn(r'(STANDBY\s*=\s*)"[^"]*"', r'\1""', text)
             keys = []
+            # v21: also blank WAKE_WORD_HINT (template "说「%s」就能唤醒我。"
+            # -- the actual on-screen prompt; wake word substituted at
+            # runtime, so value sweeps for the wake word never matched)
+            # and LISTENING (no status text while listening).
+            text, n1 = re.subn(
+                r'(("((?:STANDBY|WAKE_WORD_HINT|LISTENING))"\s*:\s*))"[^"]*"',
+                lambda m: (keys.append(m.group(3)),
+                           m.group(1) + '""')[1], text)
+            text, n2 = re.subn(
+                r'((?:STANDBY|WAKE_WORD_HINT|LISTENING)\s*=\s*)"[^"]*"',
+                r'\1""', text)
             text, n3 = re.subn(
-                r'(("([A-Za-z0-9_]+)"\s*:\s*))"[^"]*开始对话[^"]*"',
+                r'(("([A-Za-z0-9_]+)"\s*:\s*))"[^"]*(?:开始对话|就能唤醒我)[^"]*"',
                 lambda m: (keys.append(m.group(3)), m.group(1) + '""')[1],
                 text)
-            text, n4 = re.subn(r'(\w+\s*=\s*)"[^"]*开始对话[^"]*"',
+            text, n4 = re.subn(r'(\w+\s*=\s*)"[^"]*(?:开始对话|就能唤醒我)[^"]*"',
                                r'\1""', text)
             if text != orig:
                 write(f, text)
@@ -611,23 +708,73 @@ def apply_v18_standby_no_text(root):
             print("v18 standby: language sources found but no STANDBY / "
                   "开始对话 value to blank (already empty or keyed "
                   "differently; call-site blanking still applies)")
-        # DIAG: any remaining 开始对话 text anywhere under main/.
+        # DIAG: any remaining prompt text anywhere under main/ (v21:
+        # 开始对话 and the wake word; our own hajimi_* sources and the
+        # hint-filter literals are expected and skipped).
         hits = 0
         for f in sorted(main_dir.rglob("*")):
             if f.suffix not in (".cc", ".h", ".json") or not f.is_file():
                 continue
+            if f.name.startswith("hajimi_"):
+                continue
             for i, line in enumerate(read(f).splitlines(), 1):
-                if "开始对话" in line and hits < 20:
-                    print(f"  DIAG 开始对话 {f.relative_to(root)}:{i}: "
+                if ("开始对话" in line or "你好哈基米" in line) and hits < 20 \
+                        and "HajimiIsHintText" not in line and 'has("' not in line:
+                    print(f"  DIAG prompt-text {f.relative_to(root)}:{i}: "
                           f"{line.strip()[:160]}")
                     hits += 1
-        print(f"v18 standby: remaining 开始对话 sites shown x{hits}")
+        print(f"v21 standby: remaining 开始对话/你好哈基米 sites shown x{hits} "
+              "(wake-word model in assets/srmodels is untouched)")
     except Exception as e:  # never fail the build over standby text
         print(f"WARNING: v18 standby sweep failed ({e!r}); "
               "standby text may remain, build continues")
 
 
 apply_v18_standby_no_text(ROOT)
+
+
+# ------------------------------------------- v21 waiting face + no prompts
+# Idle/connecting/listening show the waiting pose (neutral_2) directly,
+# so there is no plain-neutral flash before the animator tick; listening
+# status text is blanked; the startup wake hint is skipped when its
+# template was blanked by the language sweep. Anchors FATAL + DIAG.
+def apply_v21_waiting_and_hints(root):
+    app_path = root / "main/application.cc"
+    if not app_path.exists():
+        sys.exit("FATAL v21: main/application.cc not found")
+    app = read(app_path)
+    diag("application.cc v21 waiting/hint anchors", app,
+         r"(SetStatus\(Lang::Strings::LISTENING\)|WAKE_WORD_HINT|"
+         r"SetEmotion\(\s*\"neutral\")")
+    if "HAJIMI v21 waiting" in app:
+        print("v21 waiting/hints: already applied")
+        return
+    app, n_listen = re.subn(r"(\w+)->SetStatus\(Lang::Strings::LISTENING\);",
+                            r'\1->SetStatus(""); /* HAJIMI v21 waiting: no listening text */',
+                            app)
+    if n_listen == 0:
+        sys.exit("FATAL v21: LISTENING status anchor not found; see DIAG above")
+    # Every stock display->SetEmotion("neutral") in application.cc is a
+    # waiting-state pose (idle/connecting/listening/alert/robot
+    # fallback); server emotions go through a variable, untouched.
+    app, n_pose = re.subn(r'display->SetEmotion\(\s*"neutral"\);',
+                          'display->SetEmotion("neutral_2");  // HAJIMI v21 waiting pose',
+                          app)
+    print(f"v21 waiting: listening-status x{n_listen}, waiting-pose x{n_pose}")
+    if n_pose < 3:
+        sys.exit("FATAL v21: neutral pose anchors missing; see DIAG above")
+    anchor = "    std::string message = Lang::Strings::WAKE_WORD_HINT;"
+    if anchor not in app:
+        sys.exit("FATAL v21: WAKE_WORD_HINT anchor not found; see DIAG above")
+    app = app.replace(anchor,
+                      "    if (std::string(Lang::Strings::WAKE_WORD_HINT).empty())"
+                      " return;  // HAJIMI v21 waiting: no wake hint text\n"
+                      + anchor, 1)
+    write(app_path, app)
+    print("application.cc: v21 waiting pose + no prompt text")
+
+
+apply_v21_waiting_and_hints(ROOT)
 
 # ------------------------------------------- hide top bar wifi/clock (v19)
 # User: standby shows ONLY the character -- no WiFi icon, no HH:MM clock

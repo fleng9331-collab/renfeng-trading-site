@@ -1,7 +1,8 @@
 // Project HAJIMI v14 game: 《哈基米接蜂蜜》
 // Orange cat at the bottom catches falling honey jars (+10) and the
 // occasional fish (+20). Missing a honey jar costs 1 of 3 lives.
-// Speed rises with score. * enters/exits, # starts/pauses/restarts,
+// Speed rises with score. Entered only from the app menu (v21: no
+// dedicated key); * exits, # starts/pauses/restarts inside the game,
 // up/down move left/right while held.
 //
 // Threading: a dedicated game task ticks every 40ms and does ALL LVGL
@@ -359,7 +360,7 @@ void ExitGame() {
         // Restore dialogue home: neutral cat, no residual text.
         display->SetStatus("")  /* v18: standby shows no status text */;
         display->SetChatMessage("system", "");
-        display->SetEmotion("neutral");
+        display->SetEmotion("neutral_2");  // v21 waiting pose
     }
     OnServerEmotion("neutral");  // animator resumes from neutral
     Application::GetInstance().HajimiSetGameMode(false);  // wake back on

@@ -155,47 +155,78 @@ bool IsFrameName(const char* e) {
 }
 
 struct FrameSet { const char* base; const char* frames[16]; int count; int period_ms; };
+// v21 speaking/music sets: same-family frames ONLY (no cross-emotion
+// jumps such as happy->funny), period >=900ms per step. All 50 server
+// emotions / 87 asset frames are retained; idle/listening do not use
+// these sets at all (single waiting animation in AnimatorTask).
 const FrameSet kFrameSets[] = {
-    // v19 standby: stay on ONE neutral face, only a brief blink every
-    // ~4.8s (duplicate entries are skipped, no re-decode). Other neutral
-    // variants are different expressions -- cycling them looked like the
-    // face kept switching while idle. They stay in assets for other states.
-    {"neutral", {"neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral_blink", "neutral", "neutral", "neutral", "neutral"}, 16, 300},
-    {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy", "happy_2", "happy_wave"}, 12, 260},
-    {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake", "funny", "laughing_3"}, 10, 240},
-    {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_2", "greeting", "greeting_3", "greeting", "happy"}, 12, 280},
-    {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "kissy", "loving_heart", "loving_2", "loving"}, 10, 320},
-    {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2", "melancholy", "melancholy1", "melancholy2", "melancholy1"}, 12, 380},
-    {"crying", {"crying", "crying_2", "sad_rain1", "sad_rain2", "crying_3", "crying_2", "sad_rain1", "crying", "crying_3", "sad"}, 10, 320},
-    {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "sad", "melancholy1", "melancholy2"}, 10, 450},
-    {"relaxed", {"relaxed", "relaxed_2", "relaxed_note1", "relaxed_note2", "relaxed_note1", "delicious", "relaxed_note2", "relaxed_2", "relaxed", "relaxed_note1"}, 10, 360},
-    {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "relaxed"}, 10, 500},
-    {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "confused", "thinking_2", "thinking", "thinking_3", "thinking_tilt"}, 10, 380},
-    {"surprised", {"surprised", "surprised_2", "shocked", "surprised_3", "surprised", "surprised_2", "happy", "surprised_3"}, 8, 280},
-    {"shocked", {"shocked", "shocked_2", "surprised", "shocked_3", "shocked", "shocked_2", "confused", "shocked_3"}, 8, 260},
-    {"angry", {"angry", "angry_2", "angry_3", "angry_2", "angry", "confused", "angry_3", "angry_2"}, 8, 300},
-    {"funny", {"funny", "funny_2", "silly", "funny_3", "funny", "winking", "funny_2", "funny_3"}, 8, 280},
-    {"silly", {"silly", "silly_2", "funny", "silly_3", "silly", "winking", "silly_2", "silly_3"}, 8, 280},
-    {"cool", {"cool", "cool_2", "winking", "cool_3", "cool", "confident", "cool_2", "cool_3"}, 8, 340},
-    {"confident", {"confident", "confident_2", "cool", "confident_3", "confident", "happy", "confident_2", "confident_3"}, 8, 340},
-    {"embarrassed", {"embarrassed", "embarrassed_2", "kissy", "embarrassed_3", "embarrassed", "winking", "embarrassed_2", "embarrassed_3"}, 8, 320},
-    {"kissy", {"kissy", "kissy_2", "loving", "kissy_3", "kissy", "winking", "kissy_2", "loving_heart"}, 8, 300},
-    {"delicious", {"delicious", "delicious_2", "relaxed", "delicious_3", "delicious", "happy", "delicious_2", "delicious_3"}, 8, 320},
-    {"confused", {"confused", "confused_2", "thinking", "confused_3", "confused", "surprised", "confused_2", "confused_3"}, 8, 360},
-    {"winking", {"winking", "winking_2", "happy", "winking_3", "winking", "neutral", "winking_2", "winking_3"}, 8, 300},
+    {"neutral", {"neutral_2", "neutral_2", "neutral_3", "neutral_2", "neutral_2", "neutral_4", "neutral_2", "neutral_5"}, 8, 1200},
+    {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
+    {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
+    {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_3", "greeting"}, 8, 900},
+    {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "loving", "loving_2"}, 8, 1000},
+    {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2"}, 8, 1100},
+    {"crying", {"crying", "crying_2", "crying_3", "crying_2", "crying", "crying_2", "crying_3", "crying"}, 8, 1000},
+    {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "melancholy"}, 8, 1100},
+    {"relaxed", {"relaxed", "relaxed_2", "relaxed_note1", "relaxed_note2", "relaxed_note1", "relaxed", "relaxed_note2", "relaxed_2"}, 8, 1000},
+    {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz"}, 8, 1100},
+    {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "thinking", "thinking_2", "thinking"}, 8, 1000},
+    {"surprised", {"surprised", "surprised_2", "surprised_3", "surprised_2", "surprised", "surprised_3"}, 6, 900},
+    {"shocked", {"shocked", "shocked_2", "shocked_3", "shocked_2", "shocked", "shocked_3"}, 6, 900},
+    {"angry", {"angry", "angry_2", "angry_3", "angry_2", "angry", "angry_3"}, 6, 900},
+    {"funny", {"funny", "funny_2", "funny_3", "funny_2", "funny", "funny_3"}, 6, 900},
+    {"silly", {"silly", "silly_2", "silly_3", "silly_2", "silly", "silly_3"}, 6, 900},
+    {"cool", {"cool", "cool_2", "cool_3", "cool_2", "cool", "cool_3"}, 6, 1000},
+    {"confident", {"confident", "confident_2", "confident_3", "confident_2", "confident", "confident_3"}, 6, 1000},
+    {"embarrassed", {"embarrassed", "embarrassed_2", "embarrassed_3", "embarrassed_2", "embarrassed", "embarrassed_3"}, 6, 1000},
+    {"kissy", {"kissy", "kissy_2", "kissy_3", "kissy_2", "kissy", "kissy_3"}, 6, 900},
+    {"delicious", {"delicious", "delicious_2", "delicious_3", "delicious_2", "delicious", "delicious_3"}, 6, 1000},
+    {"confused", {"confused", "confused_2", "confused_3", "confused_2", "confused", "confused_3"}, 6, 1000},
+    {"winking", {"winking", "winking_2", "winking_3", "winking_2", "winking", "winking_3"}, 6, 900},
 };
 
+// v21 single animator (apps animator is OFF). One waiting animation
+// for idle AND listening; rest animation after 5 min idle; speaking
+// keeps the server emotion, slowed, same-family frames only.
+// Waiting frames (assets, names unchanged): neutral_2 = chin-on-hands
+// wide eyes, neutral_3 = sway left, neutral_4 = sway right,
+// neutral_5 = blink. SetEmotion(name) looks the frame up by name in
+// the assets index, so concrete frame names work directly.
+struct TimedFrame { const char* frame; int ms; };
+// Centre dwell totals ~2.4s incl. a 300ms blink; sway ~1.2s each side;
+// blink roughly every 4.8s. Nothing else is shown while waiting.
+const TimedFrame kWaitCycle[] = {
+    {"neutral_2", 2400}, {"neutral_3", 1200},
+    {"neutral_2", 1050}, {"neutral_5", 300}, {"neutral_2", 1050},
+    {"neutral_4", 1200},
+    {"neutral_2", 1050}, {"neutral_5", 300}, {"neutral_2", 1050},
+};
+// Rest/bored after 5 minutes idle: slow sleepy loop, 2.5-3.5s/frame.
+const TimedFrame kRestCycle[] = {
+    {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
+    {"melancholy_3", 3000}, {"sleepy", 2600},
+};
+constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes, delivery value
+
+const char* FrameAt(const TimedFrame* cycle, int count, int64_t elapsed_ms) {
+    int64_t total = 0;
+    for (int i = 0; i < count; ++i) total += cycle[i].ms;
+    int64_t t = total > 0 ? elapsed_ms % total : 0;
+    for (int i = 0; i < count; ++i) {
+        if (t < cycle[i].ms) return cycle[i].frame;
+        t -= cycle[i].ms;
+    }
+    return cycle[0].frame;
+}
+
 void AnimatorTask(void*) {
-    // v20 waiting animation: idle = calm waiting face (same neutral,
-    // blink ~every 4.8s, gentle tilt every ~14s), NOT cycling
-    // expressions. After 5 min idle -> sleepy/bored slow animation.
-    // Listening/speaking/other states keep their expression sets at a
-    // slower, smoother pace. 50 expressions / 87 frames retained.
     int idx = 0;
     char current[24] = "";
     char last_applied[24] = "";
     int64_t idle_since = esp_timer_get_time() / 1000;
-    int64_t wait_step = 0;
+    int64_t wait_since = idle_since;
+    int64_t speak_next = 0;
+    int prev_mode = -1;  // 0 wait, 1 rest, 2 speak/music, 3 paused
     auto apply = [&](const char* frame) {
         if (strcmp(frame, last_applied) == 0) return;
         auto* display = Board::GetInstance().GetDisplay();
@@ -207,62 +238,65 @@ void AnimatorTask(void*) {
         g_applying_frame = false;
     };
     while (true) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        int64_t now = esp_timer_get_time() / 1000;
         char base[24];
         strncpy(base, g_base_emotion, sizeof(base) - 1);
         base[sizeof(base) - 1] = '\0';
-        bool base_new = g_base_changed || strcmp(base, current) != 0;
-        if (base_new) {
+        if (g_base_changed || strcmp(base, current) != 0) {
             strncpy(current, base, sizeof(current) - 1);
             current[sizeof(current) - 1] = '\0';
             g_base_changed = false;
             idx = 0;
-            strncpy(last_applied, current, sizeof(last_applied) - 1);
-            last_applied[sizeof(last_applied) - 1] = '\0';
+            speak_next = 0;  // new server emotion shows promptly
         }
         if (IsGameActive() || IsAppsActive()) {
-            idle_since = esp_timer_get_time() / 1000;
-            vTaskDelay(pdMS_TO_TICKS(300));
+            // Menu/game key resets the 5-minute timer; on return the
+            // waiting set (not rest) plays first.
+            idle_since = now;
+            wait_since = now;
+            prev_mode = 3;
             continue;
         }
         auto state = Application::GetInstance().GetDeviceState();
         bool idle = state == kDeviceStateIdle ||
                     state == kDeviceStateStarting;
-        int64_t now = esp_timer_get_time() / 1000;
-        if (!idle) {
-            idle_since = now;
-            wait_step = 0;
+        bool listening = state == kDeviceStateListening;
+        bool speaking = state == kDeviceStateSpeaking ||
+                        state == kDeviceStateNotifying;
+        bool music = g_playing.load();
+
+        if (!idle || music) idle_since = now;  // wake/talk/music resets rest timer
+
+        if (speaking || music) {
+            if (prev_mode != 2) { idx = 0; speak_next = 0; }
+            prev_mode = 2;
+            const char* want = music && !speaking ? "relaxed" : current;
             const FrameSet* set = nullptr;
-            for (const auto& s : kFrameSets) {
-                if (strcmp(s.base, current) == 0) { set = &s; break; }
+            for (const auto& fs : kFrameSets) {
+                if (strcmp(fs.base, want) == 0) { set = &fs; break; }
             }
-            if (!set) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
-            // Smoother: 1.6x slower than v18/v19 cycling.
-            vTaskDelay(pdMS_TO_TICKS(set->period_ms * 8 / 5));
-            if (g_base_changed) continue;
+            if (!set) continue;  // unknown emotion: leave server frame
+            if (now < speak_next) continue;
+            apply(set->frames[idx % set->count]);
             idx = (idx + 1) % set->count;
-            apply(set->frames[idx]);
+            speak_next = now + set->period_ms;  // >=900ms per step
             continue;
         }
-        // Idle waiting: 120ms tick, frame changes are rare and gentle.
-        vTaskDelay(pdMS_TO_TICKS(120));
-        if (g_base_changed) { idle_since = now; wait_step = 0; continue; }
-        ++wait_step;
-        int64_t idle_ms = now - idle_since;
-        if (idle_ms >= 5 * 60 * 1000) {
-            // Resting/bored after 5 minutes: slow sleepy loop.
-            static const char* const kRest[] = {
-                "sleepy", "sleepy", "sleepy_2", "sleepy",
-                "sleepy_zzz", "sleepy_zzz", "sleepy_zzz2", "sleepy"};
-            apply(kRest[(wait_step / 25) % 8]);  // ~3s per frame
-        } else if (wait_step % 40 == 39) {
-            apply("neutral_blink");              // blink ~every 4.8s
-        } else if (wait_step % 120 == 60) {
-            apply("neutral_tilt");               // gentle tilt ~14s
-        } else if (wait_step % 120 == 68) {
-            apply("neutral");
-        } else if (wait_step % 40 == 0) {
-            apply("neutral");
+
+        if (idle && now - idle_since >= kRestAfterIdleMs) {
+            if (prev_mode != 1) wait_since = now;
+            prev_mode = 1;
+            apply(FrameAt(kRestCycle, 4, now - wait_since));
+            continue;
         }
+
+        // Idle (under 5 min) or listening: the one waiting animation.
+        // Entering wait from speak/rest/menu restarts it at neutral_2.
+        if (prev_mode != 0) wait_since = now;
+        prev_mode = 0;
+        (void)listening;
+        apply(FrameAt(kWaitCycle, 9, now - wait_since));
     }
 }
 
@@ -399,11 +433,11 @@ done:
         auto* display = Board::GetInstance().GetDisplay();
         if (display) {
             display->SetStatus("");  // v18: standby shows no status text
-            display->SetEmotion("neutral");
+            display->SetEmotion("neutral_2");  // v21 waiting pose
             display->SetChatMessage("system", "");
         }
     } else {
-        SetDisplay(nullptr, "neutral", nullptr);
+        SetDisplay(nullptr, "neutral_2", nullptr);
     }
     g_playing = false;
     g_task = nullptr;
