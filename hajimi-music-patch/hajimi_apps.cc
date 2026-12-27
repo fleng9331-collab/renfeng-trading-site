@@ -199,8 +199,7 @@ static void CreateUI() {
     page_label = Label(root, 92, 137, 32, 17, "1/4", 14, 0x52677F);
 
     for (int i = 0; i < 4; ++i) {
-        rows[i] = Box(root, 5, 27 + i * 27, 82, 24,  // v16 fix: leave room for avatar
-        // 0xEDF3F9, 5);
+        rows[i] = Box(root, 5, 27 + i * 27, 82, 24, 0xEDF3F9, 5);  // v16 fix: leave room for avatar
         row_labels[i] = Label(rows[i], 3, 1, 76, 21, "", 14, 0x35475B);
     }
 
