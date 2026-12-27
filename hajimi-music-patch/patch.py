@@ -612,9 +612,9 @@ if lcd_path.exists():
             lv_obj_set_pos(hajimi_body_image, 0, -74);
 
             lv_image_set_pivot(hajimi_head_image, 56, 79);
-            lv_image_set_angle(hajimi_head_image, hajimi_head_angle);
+            lv_img_set_angle(hajimi_head_image, hajimi_head_angle);
 
-            lv_image_set_angle(hajimi_body_image, 0);
+            lv_img_set_angle(hajimi_body_image, 0);
 
             lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
             lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
@@ -634,7 +634,7 @@ if lcd_path.exists():
             hajimi_head_angle = angle_tenths;
 
             if (hajimi_head_image)
-                lv_image_set_angle(hajimi_head_image, angle_tenths);
+                lv_img_set_angle(hajimi_head_image, angle_tenths);
 
             lvgl_port_unlock();
         }
