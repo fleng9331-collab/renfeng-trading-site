@@ -37,8 +37,6 @@ extern "C" {
 namespace hajimi {
 
 void SetWaitingHeadAngle(int angle_tenths);
-void SetTransitionMs(int ms);
-void SetCharacterMotion(int dy, int scale_permille, int angle_tenths);
 
 namespace {
 
@@ -167,32 +165,31 @@ struct FrameSet { const char* base; const char* frames[16]; int count; int perio
 // emotions / 87 asset frames are retained; idle/listening do not use
 // these sets at all (single waiting animation in AnimatorTask).
 const FrameSet kFrameSets[] = {
-    // v26: speaking emotion is held, not cycled fast. Each set is
-    // mostly the matching emotion face with one gentle variant,
-    // 1600ms per step; neutral/no-emotion stays calm with a blink.
-    {"neutral", {"neutral_2", "neutral_2", "neutral_2", "neutral_blink"}, 4, 1600},
-    {"happy", {"happy", "happy", "happy_2", "happy"}, 4, 1600},
-    {"laughing", {"laughing", "laughing", "laughing_2", "laughing"}, 4, 1600},
-    {"greeting", {"greeting_wave", "greeting_wave", "greeting_2", "greeting_wave"}, 4, 1600},
-    {"loving", {"loving", "loving", "loving_2", "loving"}, 4, 1600},
-    {"sad", {"sad", "sad", "sad_2", "sad"}, 4, 1700},
-    {"crying", {"crying", "crying", "crying_2", "crying"}, 4, 1700},
-    {"melancholy", {"melancholy", "melancholy", "melancholy_3", "melancholy"}, 4, 1700},
-    {"relaxed", {"neutral_2", "neutral_2", "neutral_blink", "neutral_2"}, 4, 1600},
-    {"sleepy", {"sleepy", "sleepy", "sleepy_2", "sleepy"}, 4, 1700},
-    {"thinking", {"thinking", "thinking", "thinking_2", "thinking"}, 4, 1600},
-    {"surprised", {"surprised", "surprised", "surprised_2", "surprised"}, 4, 1600},
-    {"shocked", {"shocked", "shocked", "shocked_2", "shocked"}, 4, 1600},
-    {"angry", {"angry", "angry", "angry_2", "angry"}, 4, 1600},
-    {"funny", {"funny", "funny", "funny_2", "funny"}, 4, 1600},
-    {"silly", {"silly", "silly", "silly_2", "silly"}, 4, 1600},
-    {"cool", {"cool", "cool", "cool_2", "cool"}, 4, 1600},
-    {"confident", {"confident", "confident", "confident_2", "confident"}, 4, 1600},
-    {"embarrassed", {"embarrassed", "embarrassed", "embarrassed_2", "embarrassed"}, 4, 1600},
-    {"kissy", {"kissy", "kissy", "kissy_2", "kissy"}, 4, 1600},
-    {"delicious", {"delicious", "delicious", "delicious_2", "delicious"}, 4, 1600},
-    {"confused", {"confused", "confused", "confused_2", "confused"}, 4, 1600},
-    {"winking", {"winking", "winking", "winking_2", "winking"}, 4, 1600},
+    // Speaking neutral keeps the gentle head tilt (user-confirmed),
+    // slowed to 900ms/step so it reads as a soft sway, not flicker.
+    {"neutral", {"neutral_2", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_2", "neutral_blink"}, 8, 900},
+    {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
+    {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
+    {"greeting", {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_wave"}, 6, 900},
+    {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "loving", "loving_2"}, 8, 1000},
+    {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2"}, 8, 1100},
+    {"crying", {"crying", "crying_2", "crying_3", "crying_2", "crying", "crying_2", "crying_3", "crying"}, 8, 1000},
+    {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "melancholy"}, 8, 1100},
+    {"relaxed", {"neutral_2", "neutral", "neutral_blink", "neutral_2", "neutral", "neutral_2"}, 6, 1000},
+    {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz"}, 8, 1100},
+    {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "thinking", "thinking_2", "thinking"}, 8, 1000},
+    {"surprised", {"surprised", "surprised_2", "surprised_3", "surprised_2", "surprised", "surprised_3"}, 6, 900},
+    {"shocked", {"shocked", "shocked_2", "shocked_3", "shocked_2", "shocked", "shocked_3"}, 6, 900},
+    {"angry", {"angry", "angry_2", "angry_3", "angry_2", "angry", "angry_3"}, 6, 900},
+    {"funny", {"funny", "funny_2", "funny_3", "funny_2", "funny", "funny_3"}, 6, 900},
+    {"silly", {"silly", "silly_2", "silly_3", "silly_2", "silly", "silly_3"}, 6, 900},
+    {"cool", {"cool", "cool_2", "cool_3", "cool_2", "cool", "cool_3"}, 6, 1000},
+    {"confident", {"confident", "confident_2", "confident_3", "confident_2", "confident", "confident_3"}, 6, 1000},
+    {"embarrassed", {"embarrassed", "embarrassed_2", "embarrassed_3", "embarrassed_2", "embarrassed", "embarrassed_3"}, 6, 1000},
+    {"kissy", {"kissy", "kissy_2", "kissy_3", "kissy_2", "kissy", "kissy_3"}, 6, 900},
+    {"delicious", {"delicious", "delicious_2", "delicious_3", "delicious_2", "delicious", "delicious_3"}, 6, 1000},
+    {"confused", {"confused", "confused_2", "confused_3", "confused_2", "confused", "confused_3"}, 6, 1000},
+    {"winking", {"winking", "winking_2", "winking_3", "winking_2", "winking", "winking_3"}, 6, 900},
 };
 
 // v25 state-separated animator (single animator; apps animator OFF).
@@ -219,29 +216,17 @@ constexpr int kWaitPoseCount =
     static_cast<int>(sizeof(kWaitPoses) / sizeof(kWaitPoses[0]));
 constexpr int64_t kWaitPoseMs = 30000;
 constexpr int64_t kBlinkEveryMs = 4600;
-constexpr int64_t kBlinkMs = 400;  // v26: 0.35-0.45s blink
+constexpr int64_t kBlinkMs = 220;
 
 struct TimedFrame { const char* frame; int ms; };
-// v26 sleep: ~6 min no interaction -> drowsy (yawn / rub eyes,
-// slow); ~7 min -> fully asleep, hands down, head bowed, eyes
-// closed, ZZZ floating top-right, and she stays asleep (no
-// self-waking cycle). Wake word / any interaction changes device
-// state or opens apps, which resets idle_since below; listening,
-// speaking, music, menu, game and metronome never fall asleep
-// mid-activity because those modes return before this check and
-// keep resetting the idle timer.
-const TimedFrame kDrowsyCycle[] = {
-    {"sleepy", 4000}, {"sleepy_2", 4000},
+const TimedFrame kRestCycle[] = {
+    {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
+    {"sleepy_2", 2600}, {"melancholy_3", 3000},
+    {"melancholy2", 2800}, {"sleepy", 2600},
 };
-constexpr int kDrowsyCycleCount =
-    static_cast<int>(sizeof(kDrowsyCycle) / sizeof(kDrowsyCycle[0]));
-const TimedFrame kSleepCycle[] = {
-    {"sleepy_zzz", 2800}, {"sleepy_zzz2", 2800},
-};
-constexpr int kSleepCycleCount =
-    static_cast<int>(sizeof(kSleepCycle) / sizeof(kSleepCycle[0]));
-constexpr int64_t kDrowsyAfterIdleMs = 360000;  // ~6 minutes
-constexpr int64_t kSleepAfterIdleMs = 420000;   // ~7 minutes
+constexpr int kRestCycleCount =
+    static_cast<int>(sizeof(kRestCycle) / sizeof(kRestCycle[0]));
+constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes
 
 const char* FrameAt(const TimedFrame* cycle, int count, int64_t elapsed_ms) {
     int64_t total = 0;
@@ -262,8 +247,6 @@ void AnimatorTask(void*) {
     int64_t idle_since = esp_timer_get_time() / 1000;
     int64_t wait_since = idle_since;
     int64_t speak_next = 0;
-    int64_t transition_start = -100000;
-    int64_t transition_ms = 1050;
     int64_t nod_until = 0;   // nod+blink after listening ends
     bool was_listening = false;
 
@@ -274,32 +257,6 @@ void AnimatorTask(void*) {
         if (strcmp(frame, last_applied) == 0) return;
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
-        // v26 slow soft transitions: blink fast, waiting poses
-        // slowest, emotion/state in between.
-        {
-            auto has = [&](const char* k) {
-                return strstr(frame, k) != nullptr;
-            };
-            int fade_ms = 1050;
-            if (has("blink") || strcmp(frame, "neutral_3") == 0 ||
-                strcmp(frame, "neutral_4") == 0 ||
-                strcmp(frame, "neutral_5") == 0 ||
-                strcmp(frame, "greeting_2") == 0 ||
-                strcmp(frame, "neutral_tilt2") == 0)
-                fade_ms = 200;
-            else if (has("waiting_") || has("sleepy_zzz"))
-                fade_ms = 1800;
-            else if (has("greeting_wave") ||
-                     strcmp(frame, "neutral_2") == 0 ||
-                     strcmp(frame, "neutral_tilt") == 0)
-                fade_ms = 1500;
-            SetTransitionMs(fade_ms > 200 ? 200 : fade_ms);
-            // Motion interpolation runs the full slow duration
-            // (dip/tilt/scale, ease in-out); the bitmap itself
-            // switches near the motion peak with <=0.2s fade.
-            transition_start = esp_timer_get_time() / 1000;
-            transition_ms = fade_ms;
-        }
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
         g_applying_frame = true;
@@ -315,7 +272,7 @@ void AnimatorTask(void*) {
     };
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(66));  // v26: 15fps animation
+        vTaskDelay(pdMS_TO_TICKS(100));
         const int64_t now = esp_timer_get_time() / 1000;
 
         char base[24];
@@ -346,40 +303,6 @@ void AnimatorTask(void*) {
         const bool music = g_playing.load();
 
         if (!idle || music) idle_since = now;
-
-        // v26 continuous motion at 15fps: slow small breathing,
-        // gentle head sway, speaking bob, sleep settle. Values are
-        // interpolated here every ~66ms, not stored bitmaps.
-        {
-            const double t = now / 1000.0;
-            const double breath = sin(t * 6.2831853 / 3.6);
-            int dy = (int)lround(breath * 1.0);
-            int scale = 1000 + (int)lround((breath * 0.5 + 0.5) * 10);
-            int angle = (int)lround(sin(t * 6.2831853 / 5.2) * 6);
-            if (speaking) {
-                dy += (int)lround(sin(t * 6.2831853 / 0.9) * 1.0);
-                angle = (int)lround(sin(t * 6.2831853 / 2.6) * 8);
-            } else if (idle && now - idle_since >= kSleepAfterIdleMs) {
-                dy = 2 + (int)lround(breath * 0.6);
-                angle = 10;
-            } else if (listening) {
-                angle = 6 + (int)lround(sin(t * 6.2831853 / 4.4) * 3);
-            }
-            // Transition motion: sink + shrink + tilt through
-            // the change, ease in-out, no ghost overlap.
-            {
-                const int64_t elapsed = now - transition_start;
-                if (elapsed >= 0 && elapsed < transition_ms) {
-                    const double u = (double)elapsed / transition_ms;
-                    const double e = sin(u * 3.14159265);
-                    dy += (int)lround(e * 3);
-                    scale -= (int)lround(e * 14);
-                    angle += (int)lround(sin(u * 6.2831853) * 7);
-                }
-            }
-            if (!IsGameActive() && !IsAppsActive())
-                SetCharacterMotion(dy, scale, angle);
-        }
 
         // He finished talking: nod + blink before she speaks.
         if (was_listening && !listening && speaking)
@@ -433,18 +356,11 @@ void AnimatorTask(void*) {
             continue;
         }
 
-        // Drowsy at ~6 min idle, fully asleep from ~7 min, held
-        // until interaction (state change / apps) resets idle.
-        if (idle && now - idle_since >= kDrowsyAfterIdleMs) {
+        // Rest after five minutes idle.
+        if (idle && now - idle_since >= kRestAfterIdleMs) {
             if (prev_mode != 1) wait_since = now;
             prev_mode = 1;
-            if (now - idle_since >= kSleepAfterIdleMs) {
-                apply(FrameAt(kSleepCycle, kSleepCycleCount,
-                              now - wait_since));
-            } else {
-                apply(FrameAt(kDrowsyCycle, kDrowsyCycleCount,
-                              now - wait_since));
-            }
+            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
             continue;
         }
 
@@ -468,34 +384,8 @@ void PlaybackTask(void* arg) {
     SongInfo* info = static_cast<SongInfo*>(arg);
     g_playing = true;
 
-    // v26: wait until the spoken reply has completely finished,
-    // then a clear gap, before any music PCM is queued. The old
-    // fixed 3.5s wait overlapped longer replies. Poll device
-    // state; require 900ms continuously not speaking/notifying
-    // (and at least 1s total), cap 120s so a stuck state cannot
-    // wedge playback forever.
-    {
-        int64_t waited_ms = 0;
-        int64_t quiet_ms = 0;
-        while (!g_stop && waited_ms < 120000) {
-            const auto state =
-                Application::GetInstance().GetDeviceState();
-            const bool talking =
-                state == kDeviceStateSpeaking ||
-                state == kDeviceStateNotifying;
-            quiet_ms = talking ? 0 : quiet_ms + 100;
-            if (waited_ms >= 1000 && quiet_ms >= 900) break;
-            vTaskDelay(pdMS_TO_TICKS(100));
-            waited_ms += 100;
-        }
-        if (g_stop) {
-            g_playing = false;
-            g_task = nullptr;
-            delete info;
-            vTaskDelete(nullptr);
-            return;
-        }
-    }
+    // Let the model's spoken reply finish before music starts.
+    for (int i = 0; i < 35 && !g_stop; i++) vTaskDelay(pdMS_TO_TICKS(100));
 
     static std::atomic<bool> decoders_registered{false};
     if (!decoders_registered.exchange(true)) {

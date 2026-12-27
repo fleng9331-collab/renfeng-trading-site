@@ -515,12 +515,11 @@ if lcd_path.exists():
         // HAJIMI v24: fixed character geometry and fixed foreground subtitle.
         static bool hajimi_has_chat_text = false;
         static int hajimi_emoji_img_w = 0;
-        // v26 continuous motion (15fps animator): breathing scale,
-        // gentle bob and head tilt, interpolated every ~66ms.
-        static int hajimi_motion_dy = 0;
-        static int hajimi_motion_scale = 1000;  // permille
-        static int hajimi_motion_angle = 0;     // 0.1 degree
-        static int hajimi_transition_ms = 1050;
+        // v27-layout: geometry/style applied once. HajimiLayoutChat
+        // runs on every SetEmotion frame change; re-setting the
+        // label long-mode/width each frame would restart the
+        // subtitle scroll animation and it would never move.
+        static bool hajimi_layout_done = false;
         
         static bool HajimiIsHintText(const char* s) {
             if (!s || !s[0]) return false;
@@ -541,48 +540,46 @@ if lcd_path.exists():
                                      lv_obj_t* label,
                                      lv_obj_t* emoji_box,
                                      lv_obj_t* emoji_image) {
-            // v26: character centred horizontally and vertically in
-            // the area above the subtitle strip; geometry never
-            // depends on whether a subtitle exists, so she never
-            // shifts up for text. No box border/background: the
-            // default box outline was the seam lines at left/right
-            // and across the lower middle.
-            if (emoji_box) {
+            // v27-layout ONLY (animation frozen at v25): character
+            // centred in the area above the subtitle strip, geometry
+            // never depends on whether a subtitle exists, so she
+            // never shifts up for text. Box style fully cleared:
+            // the default box border/background/pad edges were the
+            // seam lines across the lower middle and at the right
+            // (v25: 112x112 box at y=0, bottom edge y=112, right
+            // edge x=120, plus the 124-wide white bar top at y=118).
+            if (emoji_box && !hajimi_layout_done) {
                 lv_obj_remove_style_all(emoji_box);
                 lv_obj_set_style_bg_opa(emoji_box, LV_OPA_TRANSP, 0);
                 lv_obj_set_style_border_width(emoji_box, 0, 0);
+                lv_obj_set_style_outline_width(emoji_box, 0, 0);
+                lv_obj_set_style_shadow_width(emoji_box, 0, 0);
                 lv_obj_set_style_pad_all(emoji_box, 0, 0);
                 lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_SCROLLABLE);
-                lv_obj_set_size(emoji_box, 124, 124);
-                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 6);
+                // Full width, 124 tall starting y=2: native 124x124
+                // frame at 1:1 (no non-integer shrink), centred
+                // x=2..126, y=2..126.
+                lv_obj_set_size(emoji_box, 128, 124);
+                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 2);
                 lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_invalidate(emoji_box);
             }
-        
+
             if (emoji_image && hajimi_emoji_img_w > 0) {
                 const int32_t scale =
-                    ((124 * 256) / hajimi_emoji_img_w) *
-                    hajimi_motion_scale / 1000;
+                    (124 * 256) / hajimi_emoji_img_w;
                 lv_image_set_scale(emoji_image, scale);
+                lv_img_set_angle(emoji_image, 0);
                 lv_obj_center(emoji_image);
-                lv_obj_set_style_transform_translate_y(
-                    emoji_image, hajimi_motion_dy, 0);
-                lv_img_set_angle(emoji_image, hajimi_motion_angle);
             }
-        
-            // v26: bottom single-line scrolling subtitle strip:
-            // x=2, y=136, 124x24, below the character, never
-            // covering her. No border (seam line source).
-            if (bottom_bar) {
-                lv_obj_set_size(bottom_bar, 124, 22);
-                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 138);
-                // v26 speaking UI: no horizontal lines at all --
-                // no border, no outline, plain white strip fully
-                // inside the screen, below the character.
-                lv_obj_set_style_border_width(bottom_bar, 0, 0);
-                lv_obj_set_style_outline_width(bottom_bar, 0, 0);
-                lv_obj_set_style_shadow_width(bottom_bar, 0, 0);
-                lv_obj_set_style_radius(bottom_bar, 0, 0);
+
+            // v27-layout: bottom single-line subtitle strip,
+            // x=0, y=126, 128x32, directly below the character
+            // (no gap, no overlap), full width so no side edges,
+            // no border/outline/shadow/radius seam lines.
+            if (bottom_bar && !hajimi_layout_done) {
+                lv_obj_set_size(bottom_bar, 128, 32);
+                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 126);
                 lv_obj_set_style_pad_all(bottom_bar, 1, 0);
                 lv_obj_set_style_pad_row(bottom_bar, 0, 0);
                 lv_obj_set_style_bg_color(
@@ -590,20 +587,18 @@ if lcd_path.exists():
                 lv_obj_set_style_bg_opa(
                     bottom_bar, LV_OPA_COVER, 0);
                 lv_obj_set_style_border_width(bottom_bar, 0, 0);
+                lv_obj_set_style_outline_width(bottom_bar, 0, 0);
+                lv_obj_set_style_shadow_width(bottom_bar, 0, 0);
+                lv_obj_set_style_radius(bottom_bar, 0, 0);
                 lv_obj_clear_flag(bottom_bar, LV_OBJ_FLAG_SCROLLABLE);
             }
-        
-            if (label) {
-                lv_obj_set_width(label, 144);
-                lv_obj_set_height(label, 18);
-                // Smaller subtitle text (0.85x), anchored left so
-                // the single scrolling line stays inside the strip.
-                lv_obj_set_style_transform_pivot_x(label, 0, 0);
-                lv_obj_set_style_transform_pivot_y(label, 9, 0);
-                lv_obj_set_style_transform_scale_x(label, 218, 0);
-                lv_obj_set_style_transform_scale_y(label, 218, 0);
-                // Single line, scrolls left-to-right (circular) so
-                // the full text is always shown, nothing cut off.
+
+            if (label && !hajimi_layout_done) {
+                lv_obj_set_width(label, 124);
+                lv_obj_set_height(label, 30);
+                // One horizontal line, scrolls left-to-right
+                // (circular) so the full text is shown, never cut,
+                // never covering the character above the strip.
                 lv_label_set_long_mode(
                     label, LV_LABEL_LONG_SCROLL_CIRCULAR);
                 lv_obj_set_style_text_align(
@@ -615,6 +610,8 @@ if lcd_path.exists():
                 lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
             }
         
+            hajimi_layout_done = true;
+
             if (bottom_bar) {
                 if (hajimi_has_chat_text) {
                     lv_obj_clear_flag(bottom_bar, LV_OBJ_FLAG_HIDDEN);
@@ -637,90 +634,33 @@ if lcd_path.exists():
         static lv_obj_t* hajimi_original_image = nullptr;
         static int hajimi_head_angle = 0;
 
-        // HAJIMI v26: one full image + one fade layer on top.
-        // On every frame change the previous frame is copied to the
-        // fade layer and cross-faded out with ease-in-out, so pose /
-        // emotion / state changes are continuous animation, never a
-        // hard jump cut. Durations are set by the animator:
-        // blink ~0.2s, emotion/state 0.9-1.2s, waiting pose
-        // 1.5-2s, sleep ZZZ ~1.2s.
-        static lv_obj_t* hajimi_fade_image = nullptr;
-        static const lv_image_dsc_t* hajimi_prev_src = nullptr;
-
-        static void HajimiFadeExec(void* var, int32_t value) {
-            auto* obj = static_cast<lv_obj_t*>(var);
-            lv_obj_set_style_opa(obj, (lv_opa_t)value, 0);
-            if (value <= 0)
-                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-        }
-
+        // HAJIMI v25: no split layers. The v24 head/body clip cut through
+        // the long hair (lower hair stuck to body) and left ghost residue.
+        // One full image, whole character incl. all hair moves together;
+        // invalidate the full character area on every frame change so no
+        // old-frame pixels survive.
         static void HajimiSplitSync(const lv_image_dsc_t* src) {
+            (void)src;
+            if (hajimi_head_clip)
+                lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_body_clip)
+                lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
             if (hajimi_original_image) {
                 lv_obj_clear_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+                lv_img_set_angle(hajimi_original_image, 0);
                 lv_obj_t* parent = lv_obj_get_parent(hajimi_original_image);
                 if (parent) lv_obj_invalidate(parent);
                 lv_obj_invalidate(hajimi_original_image);
             }
-            if (hajimi_fade_image && hajimi_prev_src &&
-                src && src != hajimi_prev_src) {
-                lv_image_set_src(hajimi_fade_image, hajimi_prev_src);
-                if (hajimi_emoji_img_w > 0) {
-                    lv_image_set_scale(
-                        hajimi_fade_image,
-                        ((124 * 256) / hajimi_emoji_img_w) *
-                            hajimi_motion_scale / 1000);
-                }
-                lv_obj_center(hajimi_fade_image);
-                lv_obj_set_style_transform_translate_y(
-                    hajimi_fade_image, hajimi_motion_dy, 0);
-                lv_img_set_angle(hajimi_fade_image, hajimi_motion_angle);
-                lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_foreground(hajimi_fade_image);
-                lv_anim_delete(hajimi_fade_image, HajimiFadeExec);
-                lv_anim_t anim;
-                lv_anim_init(&anim);
-                lv_anim_set_var(&anim, hajimi_fade_image);
-                lv_anim_set_values(&anim, LV_OPA_COVER, LV_OPA_TRANSP);
-                lv_anim_set_duration(&anim, hajimi_transition_ms);
-                lv_anim_set_exec_cb(&anim, HajimiFadeExec);
-                lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
-                lv_anim_start(&anim);
-            }
-            if (src) hajimi_prev_src = src;
         }
 
+        // Called by the single music AnimatorTask. Angle unit: 0.1 degree.
         namespace hajimi {
         void SetWaitingHeadAngle(int angle_tenths) {
-            hajimi_motion_angle = angle_tenths < -25 ? -25 :
-                                  angle_tenths > 25 ? 25 : angle_tenths;
-        }
-        void SetTransitionMs(int ms) {
-            hajimi_transition_ms = ms < 80 ? 80 : ms > 200 ? 200 : ms;  // v26: no long crossfade ghosting
-        }
-        // Called every ~66ms (15fps) by the animator with
-        // interpolated breathing / bob / head-tilt values.
-        void SetCharacterMotion(int dy, int scale_permille,
-                                int angle_tenths) {
-            hajimi_motion_dy = dy;
-            hajimi_motion_scale = scale_permille;
-            SetWaitingHeadAngle(angle_tenths);
-            if (hajimi_original_image && hajimi_emoji_img_w > 0) {
-                lv_image_set_scale(
-                    hajimi_original_image,
-                    ((124 * 256) / hajimi_emoji_img_w) *
-                        scale_permille / 1000);
-                lv_obj_set_style_transform_translate_y(
-                    hajimi_original_image, dy, 0);
-                lv_img_set_angle(hajimi_original_image,
-                                 hajimi_motion_angle);
-                lv_obj_invalidate(hajimi_original_image);
-            }
-            if (hajimi_fade_image &&
-                !lv_obj_has_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_set_style_transform_translate_y(
-                    hajimi_fade_image, dy, 0);
-                lv_img_set_angle(hajimi_fade_image, hajimi_motion_angle);
-            }
+            angle_tenths = angle_tenths < -25 ? -25 :
+                           angle_tenths > 25 ? 25 : angle_tenths;
+
+            (void)angle_tenths;  // v25: full-frame poses, no layer rotation
         }
         }  // namespace hajimi
         """
@@ -744,14 +684,30 @@ if lcd_path.exists():
             // HAJIMI v24 split renderer: 112x112 fixed portrait character.
             hajimi_original_image = emoji_image_;  // v25: original stays visible
 
-            // v26: no split clip layers (their edges were seam
-            // lines). One fade layer for crossfade transitions.
-            hajimi_fade_image = lv_image_create(emoji_box_);
-            lv_obj_remove_style_all(hajimi_fade_image);
-            lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_add_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_center(hajimi_fade_image);
+            hajimi_head_clip = lv_obj_create(screen);
+            lv_obj_remove_style_all(hajimi_head_clip);
+            lv_obj_set_size(hajimi_head_clip, 112, 86);
+            lv_obj_align(hajimi_head_clip, LV_ALIGN_TOP_MID, 0, 0);
+            lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_clip_corner(hajimi_head_clip, false, 0);
+            lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);  // v27-layout: unused clip never draws
+
+            hajimi_body_clip = lv_obj_create(screen);
+            lv_obj_remove_style_all(hajimi_body_clip);
+            lv_obj_set_size(hajimi_body_clip, 112, 38);
+            lv_obj_align(hajimi_body_clip, LV_ALIGN_TOP_MID, 0, 74);
+            lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_clip_corner(hajimi_body_clip, false, 0);
+            lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);  // v27-layout: unused clip never draws
+
+            hajimi_head_image = lv_image_create(hajimi_head_clip);
+            hajimi_body_image = lv_image_create(hajimi_body_clip);
+
+            lv_obj_remove_style_all(hajimi_head_image);
+            lv_obj_remove_style_all(hajimi_body_image);
+
+            lv_obj_set_pos(hajimi_head_image, 0, 0);
+            lv_obj_set_pos(hajimi_body_image, 0, -74);
         """
             lcd = lcd.replace(
                 setup_anchor,
@@ -810,13 +766,7 @@ if lcd_path.exists():
             "    hajimi_has_chat_text = content != nullptr && content[0] != '\\0';"
             "  // HAJIMI v21 two-line\n"
             "    HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
-            + anchor +
-            "\n    {  // HAJIMI v26 readable scroll speed by text length\n"
-            "        size_t hajimi_len = content ? strlen(content) : 0;\n"
-            "        uint32_t hajimi_dur = 5000 + (uint32_t)hajimi_len * 220;\n"
-            "        if (hajimi_dur > 30000) hajimi_dur = 30000;\n"
-            "        lv_obj_set_style_anim_duration(chat_message_label_, hajimi_dur, 0);\n"
-            "    }", 1)
+            + anchor, 1)
         anchor = ("    lv_anim_delete(chat_message_label_, nullptr);\n"
                   '    lv_label_set_text(chat_message_label_, "");')
         if anchor not in lcd:

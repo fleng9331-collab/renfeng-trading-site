@@ -490,51 +490,30 @@ static void UpdateWifi(int64_t now) {
 // 编译期展开音频数据，不在节拍循环中进行 Base64 解码。
 // -----------------------------------------------------------------------------
 
-// HAJIMI v26 metronome sound + scheduler.
-// v25 feedback: volume swung loud/quiet and the rhythm sped up and
-// slowed down. Causes: strong/weak amplitudes were far apart
-// (0.62 vs 0.44), every beat recomputed sin/exp and allocated, and
-// beats were fired from the 50ms UI frame task, so display work
-// jittered them. v26 fixes all three:
-//  * click PCM is pre-generated once (strong/weak, same length,
-//    near-equal loudness 0.58/0.52; beat 1 is told apart by pitch
-//    880Hz vs 660Hz, not by volume);
-//  * a dedicated high-priority task owns the beats, woken by an
-//    esp_timer armed on the absolute beat timetable (origin +
-//    k * 60s / bpm), so UI rendering can never delay or bunch
-//    beats; the next click is copied ready before the deadline.
-struct BeatClicks {
-    static constexpr int kSampleRate = 24000;
-    static constexpr int kSamples = kSampleRate * 32 / 1000;  // 32ms
-
-    int16_t strong[kSamples];
-    int16_t weak[kSamples];
-    bool ready = false;
-
-    void Build() {
-        if (ready) return;
-        BuildOne(strong, 880, 0.58f);
-        BuildOne(weak, 660, 0.52f);
-        ready = true;
+// HAJIMI v24 metronome sound: soft wooden tick, beat 1 only slightly
+// brighter than beats 2-4. 24kHz mono PCM through the existing queue.
+static void PlayBeatPcm(bool strong) {
+    constexpr int kSampleRate = 24000;
+    const int frequency = strong ? 740 : 620;
+    const int duration_ms = strong ? 34 : 28;
+    const float amplitude = strong ? 0.62f : 0.44f;  // v25: was 0.10/0.075, far too quiet
+    const int samples = kSampleRate * duration_ms / 1000;
+    const int attack = Larger(1, kSampleRate / 1000);
+    std::vector<int16_t> pcm(samples);
+    constexpr float kTwoPi = 6.28318530718f;
+    for (int i = 0; i < samples; ++i) {
+        const float t = static_cast<float>(i) / kSampleRate;
+        float envelope = expf(-4.5f * t / (duration_ms / 1000.0f));
+        if (i < attack) envelope *= static_cast<float>(i) / attack;
+        const float wave = (sinf(kTwoPi * frequency * t) +
+                            0.08f * sinf(kTwoPi * frequency * 2.4f * t)) / 1.08f;
+        pcm[i] = static_cast<int16_t>(Clamp(
+            static_cast<int>(wave * envelope * amplitude * 32767.0f),
+            -32767, 32767));
     }
-
-    static void BuildOne(int16_t* out, int frequency, float amplitude) {
-        constexpr float kTwoPi = 6.28318530718f;
-        const int attack = Larger(1, kSampleRate / 1000);
-        for (int i = 0; i < kSamples; ++i) {
-            const float t = static_cast<float>(i) / kSampleRate;
-            float envelope = expf(-4.5f * t / 0.032f);
-            if (i < attack) envelope *= static_cast<float>(i) / attack;
-            const float wave = (sinf(kTwoPi * frequency * t) +
-                                0.08f * sinf(kTwoPi * frequency * 2.4f * t)) / 1.08f;
-            out[i] = static_cast<int16_t>(Clamp(
-                static_cast<int>(wave * envelope * amplitude * 32767.0f),
-                -32767, 32767));
-        }
-    }
-};
-
-static BeatClicks beat_clicks;
+    Application::GetInstance().GetAudioService()
+        .PushPcmToPlaybackQueue(std::move(pcm), nullptr);
+}
 
 struct BeatClock {
     static constexpr int64_t unit = 60000000LL;
@@ -546,173 +525,43 @@ struct BeatClock {
     int64_t base = 0;
     int64_t last = -1;
 
-    // Guards bpm/on/origin/base/last between the UI task (Start/Speed
-    // and Phase reads) and the beat task.
-    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-    esp_timer_handle_t timer = nullptr;
-    TaskHandle_t task = nullptr;
-    uint32_t generation = 0;  // bumped on Start/Speed to drop stale wakes
-
     int64_t Phase(int64_t us) const {
         return on ? base + (us - origin) * bpm : 0;
-    }
-
-    // Absolute time (us) of beat index k on the current timetable.
-    int64_t BeatTimeLocked(int64_t k) const {
-        return origin + (k * unit - base + bpm - 1) / bpm;
-    }
-
-    int64_t Due() {
-        portENTER_CRITICAL(&mux);
-        int64_t due = BeatTimeLocked(last + 1);
-        portEXIT_CRITICAL(&mux);
-        return due;
     }
 
     void Speed(int next, int64_t us) {
         next = Clamp(next, 40, 200);
 
-        portENTER_CRITICAL(&mux);
-        if (next == bpm) {
-            portEXIT_CRITICAL(&mux);
-            return;
-        }
+        if (next == bpm) return;
+
         base = Phase(us);
         origin = us;
         bpm = next;
-        ++generation;
-        bool running = on;
-        portEXIT_CRITICAL(&mux);
-
-        if (running) Arm();
     }
 
     void Start(bool enable, int64_t us) {
-        portENTER_CRITICAL(&mux);
         on = enable;
         base = 0;
         origin = us;
         last = -1;
-        ++generation;
-        portEXIT_CRITICAL(&mux);
-
-        if (enable) {
-            EnsureTask();
-            Arm();
-        } else if (timer) {
-            esp_timer_stop(timer);
-        }
     }
 
-    void EnsureTask() {
-        beat_clicks.Build();
-        if (!timer) {
-            esp_timer_create_args_t args{};
-            args.callback = &BeatClock::TimerCallback;
-            args.arg = this;
-            args.name = "hj_beat";
-            esp_timer_create(&args, &timer);
-        }
-        if (!task) {
-            // Well above the UI task (3) and animator (2): display
-            // work must never hold a beat back.
-            xTaskCreate(&BeatClock::TaskEntry, "hj_beat", 4096,
-                        this, 12, &task);
-        }
+    int64_t Due() const {
+        return origin +
+               ((last + 1) * unit - base + bpm - 1) / bpm;
     }
 
-    static void TimerCallback(void* arg) {
-        auto* self = static_cast<BeatClock*>(arg);
-        if (self->task) xTaskNotifyGive(self->task);
-    }
+    void Tick(int64_t us) {
+        if (!on || us < origin) return;
 
-    static void TaskEntry(void* arg) {
-        static_cast<BeatClock*>(arg)->Run();
-    }
+        int64_t index = Phase(us) / unit;
 
-    // Arm the timer for the next beat on the absolute timetable.
-    void Arm() {
-        if (!timer) return;
-        portENTER_CRITICAL(&mux);
-        bool running = on;
-        int64_t due = BeatTimeLocked(last + 1);
-        portEXIT_CRITICAL(&mux);
-        if (!running) return;
+        if (index <= last) return;
 
-        esp_timer_stop(timer);
-        int64_t delay = due - esp_timer_get_time();
-        if (delay < 1) delay = 1;
-        esp_timer_start_once(timer, static_cast<uint64_t>(delay));
-    }
+        // 遇到系统阻塞时跳过已经错过的节拍，避免连续补播。
+        last = index;
 
-    void Run() {
-        std::vector<int16_t> next_pcm;
-        int64_t prepared_for = -2;
-        uint32_t prepared_generation = 0;
-
-        for (;;) {
-            // Prepare the next click copy ahead of its deadline so
-            // the wake path is just one queue push.
-            portENTER_CRITICAL(&mux);
-            bool running = on;
-            int64_t next_index = last + 1;
-            uint32_t gen = generation;
-            portEXIT_CRITICAL(&mux);
-
-            if (running &&
-                (prepared_for != next_index ||
-                 prepared_generation != gen)) {
-                const int16_t* src = (next_index % 4 == 0)
-                    ? beat_clicks.strong
-                    : beat_clicks.weak;
-                next_pcm.assign(src, src + BeatClicks::kSamples);
-                prepared_for = next_index;
-                prepared_generation = gen;
-            }
-
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-            const int64_t now = esp_timer_get_time();
-
-            portENTER_CRITICAL(&mux);
-            if (!on || gen != generation) {
-                bool running = on;
-                portEXIT_CRITICAL(&mux);
-                prepared_for = -2;
-                // The wake that brought us here may have been the
-                // one-shot for the new timetable; re-arm so the
-                // next beat is never lost after Start/Speed.
-                if (running) Arm();
-                continue;
-            }
-            int64_t index = Phase(now) / unit;
-            if (index <= last) {
-                portEXIT_CRITICAL(&mux);
-                Arm();
-                continue;
-            }
-            int64_t due = BeatTimeLocked(index);
-            last = index;
-            portEXIT_CRITICAL(&mux);
-
-            // Skip a beat that is badly late instead of bunching it
-            // against the next one; the timetable itself never
-            // drifts, so following beats stay exactly spaced.
-            if (now - due <= 80000) {
-                if (prepared_for != index ||
-                    prepared_generation != gen) {
-                    const int16_t* src = (index % 4 == 0)
-                        ? beat_clicks.strong
-                        : beat_clicks.weak;
-                    next_pcm.assign(src, src + BeatClicks::kSamples);
-                }
-                Application::GetInstance().GetAudioService()
-                    .PushPcmToPlaybackQueue(std::move(next_pcm), nullptr);
-                prepared_for = -2;
-            }
-
-            Arm();
-        }
+        PlayBeatPcm(index % 4 == 0);  // beat 1 slightly brighter
     }
 };
 
@@ -6739,15 +6588,13 @@ static void HjRenderPose(int progress, int beatIndex, int pulse) {
                 sx += cosf(phase - 0.55f) * 1.6f * tip * side;
             }
 
-            const int ix = static_cast<int>(sx);
-            const int iy = static_cast<int>(sy);
+            const int ix =
+                Clamp(static_cast<int>(sx), 0, 123);
 
-            // Outside the source art is background, never a clamped
-            // edge pixel: clamping smeared visible seam lines along
-            // the left side and lower middle as the head turned.
-            uint16_t color = 0xFFBD;  // MET_BG cream in RGB565
-            if (ix >= 0 && ix < 124 && iy >= 0 && iy < 124)
-                color = source[iy * 124 + ix];
+            const int iy =
+                Clamp(static_cast<int>(sy), 0, 123);
+
+            uint16_t color = source[iy * 124 + ix];
 
             const unsigned r = (color >> 11) & 31;
             const unsigned g = (color >> 5) & 63;
@@ -6777,21 +6624,14 @@ static void DrawBeatRings(const Pen& p,
                           int progress_permille,
                           int beat_index,
                           int pulse) {
-    // Clear the full art area first: no residue from the previous
-    // frame or page can survive at the edges.
-    p.RawRect(p.ox, p.oy, 128, 114, MET_BG, 0);
-
     HjRenderPose(progress_permille, beat_index, pulse);
 
-    // Character centred horizontally and seated lower in the art
-    // area (was 96x96 at y=2, hugging the top edge): 90x90 at
-    // x=19,y=8 puts her centre on x=64 with headroom above and the
-    // beat dots clear below.
+    // Fixed portrait character: 96x96, centred, never rotated/cropped.
     lv_area_t area{};
-    area.x1 = p.ox + 19;
-    area.y1 = p.oy + 8;
-    area.x2 = area.x1 + 89;
-    area.y2 = area.y1 + 89;
+    area.x1 = p.ox + 16;
+    area.y1 = p.oy + 2;
+    area.x2 = area.x1 + 95;
+    area.y2 = area.y1 + 95;
     lv_draw_image_dsc_t image;
     lv_draw_image_dsc_init(&image);
     image.src = &kHjImage;
@@ -9676,6 +9516,12 @@ static void RunFrame(int64_t now) {
 
     HandleInput(now);
 
+    if (inside && current == METRONOME &&
+        !leaving && beat.on) {
+
+        beat.Tick(esp_timer_get_time());
+    }
+
     FunctionTick(now);
 
     WeatherTick(now);
@@ -9711,6 +9557,12 @@ static void AppsTask(void*) {
         }
 
         us = esp_timer_get_time();
+
+        if (inside && current == METRONOME &&
+            !leaving && beat.on) {
+
+            beat.Tick(us);
+        }
 
         int64_t deadline = next_frame;
 
