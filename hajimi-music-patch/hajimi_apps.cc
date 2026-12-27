@@ -408,7 +408,7 @@ static void CreateUI() {
 
     ClearCache();
 
-    normal_font = lv_obj_get_style_text_font(lv_screen_active(), 0);
+    normal_font = lv_obj_get_style_text_font(lv_screen_active(), LV_PART_MAIN);
     if (!normal_font) normal_font = LV_FONT_DEFAULT;
 
     number_font = normal_font;
