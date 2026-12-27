@@ -2302,7 +2302,7 @@ struct Interface {
     void Create() {
         if (root) return;
 
-        ui_font = lv_obj_get_style_text_font(lv_screen_active(), 0);
+        ui_font = lv_obj_get_style_text_font(lv_screen_active(), LV_PART_MAIN);
         if (!ui_font) ui_font = LV_FONT_DEFAULT;
 
         root = lv_obj_create(lv_layer_top());

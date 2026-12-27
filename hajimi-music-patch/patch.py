@@ -491,6 +491,27 @@ if lcd_path.exists():
                           1)
         write(lcd_path, lcd)
         print("lcd_display.cc: emotion notify inserted")
+    # v18 big standby character: stock code shows emotion PNG at natural
+    # size (96x96 = only 75% of 128 width). Scale every emotion frame to
+    # 120px wide on the 128x160 screen (94% width, 75% height, >half the
+    # screen; 4px side margins, head not cropped in either layout --
+    # centred box, or top offset minus 12px overshoot for 96px frames).
+    # Dynamic from header.w so 96 or 112px assets both display at 120.
+    if "HAJIMI v18 big emotion" not in lcd:
+        anchor = ("        lv_image_set_src(emoji_image_, image->image_dsc());\n"
+                  "        emotion_uses_image_ = true;")
+        if anchor in lcd:
+            lcd = lcd.replace(anchor,
+                "        lv_image_set_src(emoji_image_, image->image_dsc());\n"
+                "        { auto hajimi_dsc = image->image_dsc();  // HAJIMI v18 big emotion 120px\n"
+                "          if (hajimi_dsc && hajimi_dsc->header.w > 0)\n"
+                "              lv_image_set_scale(emoji_image_, 120 * 256 / hajimi_dsc->header.w); }\n"
+                "        emotion_uses_image_ = true;", 1)
+            write(lcd_path, lcd)
+            print("lcd_display.cc: emotion scaled to 120px wide (v18)")
+        else:
+            print("WARNING: SetEmotion image anchor not found; emotion "
+                  "stays natural size")
 else:
     print("WARNING: main/display/lcd_display.cc not found; emotion animator "
           "will only follow music/neutral, not server emotions")
