@@ -2646,18 +2646,19 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 }
 
 // -----------------------------------------------------------------------------
-// 大摆锤节拍器绘制
-// 独立 90x90 绘制区域。
-// 采用余弦相位计算，摆杆到达两侧端点时触发节拍。
+// 节拍器绘制：呼吸扩散环 + 四拍圆点
+// 独立 110x110 绘制区域，圆心 (55,55)。
+// 同心环随拍相位由内向外扩散并淡出；强拍珊瑚色更亮更粗，
+// 弱拍金色。中央留给 BPM 大字（RenderMetronome 叠加绘制）。
 // -----------------------------------------------------------------------------
 
-static void DrawPendulum(const Pen& p,
-                         int angle_millirad,
-                         int beat_index,
-                         int pulse) {
-    // v21 warm minimal pendulum in a 90x90 box (raw pixels, q.size=64):
-    // cream disc, thin rose ring, four small beat dots, fine brown rod,
-    // coral/gold bob. No dark panel, no blue glow.
+static void DrawBeatRings(const Pen& p,
+                          int progress_permille,
+                          int beat_index,
+                          int pulse) {
+    // v21 warm minimal beat rings in a 110x110 box (raw pixels,
+    // q.size=64): cream face, thin rose ring, expanding concentric
+    // rings, four beat dots. No swinging parts, no blue.
     Pen q{p.layer, p.ox, p.oy, 64};
 
     bool playing = beat_index >= 0;
@@ -2667,60 +2668,84 @@ static void DrawPendulum(const Pen& p,
     if (!playing) accent = 0xD8BBA6;  // idle tan
 
     pulse = Clamp(pulse, 0, 255);
+    progress_permille = Clamp(progress_permille, 0, 999);
 
     // Soft halo + thin rose ring + cream face.
-    q.Circle(45, 45, 44, 0xFBE3D3);
-    q.Circle(45, 45, 43, MET_EDGE);
-    q.Circle(45, 45, 41, MET_PANEL);
-    // Faint inner ring for depth (rose tint, 1px).
-    q.Circle(45, 45, 36, 0xF7DCE4);
-    q.Circle(45, 45, 35, MET_PANEL);
+    q.Circle(55, 55, 54, 0xFBE3D3);
+    q.Circle(55, 55, 52, MET_EDGE);
+    q.Circle(55, 55, 50, MET_PANEL);
+    // Faint static guide ring for depth (rose tint, 1px).
+    q.Circle(55, 55, 46, 0xF7DCE4);
+    q.Circle(55, 55, 45, MET_PANEL);
 
-    // Four beat dots near the top; active dot grows, strong = coral.
+    if (playing) {
+        // Three concentric rings breathing outward: each ring's
+        // phase is offset by a third of a beat, radius grows
+        // 34 -> 45 while its colour fades into the cream face.
+        // Drawn largest first so inner rings never erase outer ones.
+        // A fresh ring is born bright at the centre medallion edge
+        // exactly on the beat; strong beats are brighter/thicker.
+        struct Ring { int radius; int thickness; uint32_t color; };
+        Ring rings[3];
+        for (int k = 0; k < 3; ++k) {
+            int phase = (progress_permille + k * 333) % 1000;
+            int radius = 34 + phase * 11 / 1000;
+            int fade = 255 - phase * 200 / 1000;  // 255 -> 55
+            int strength = fade * (strong ? 255 : 200) / 255;
+            rings[k].radius = radius;
+            rings[k].thickness = (strong && phase < 350) ? 3 : 2;
+            rings[k].color = BlendColor(MET_PANEL, accent, strength);
+        }
+        // Sort descending by radius (3 elements, simple bubble).
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 3; ++j) {
+                if (rings[j].radius > rings[i].radius) {
+                    Ring tmp = rings[i];
+                    rings[i] = rings[j];
+                    rings[j] = tmp;
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k) {
+            q.Circle(55, 55, rings[k].radius, rings[k].color);
+            q.Circle(55, 55,
+                     rings[k].radius - rings[k].thickness,
+                     MET_PANEL);
+        }
+    } else {
+        // Idle: two quiet static rose-tint rings, nothing moves.
+        q.Circle(55, 55, 42, 0xF3D9C8);
+        q.Circle(55, 55, 40, MET_PANEL);
+        q.Circle(55, 55, 35, 0xF7E3D2);
+        q.Circle(55, 55, 33, MET_PANEL);
+    }
+
+    // Centre medallion behind the BPM digits (drawn by caller).
+    q.Circle(55, 55, 32, 0xFFF1E2);
+    q.Circle(55, 55, 31, MET_PANEL);
+
+    // Four beat dots along the bottom inside the ring; the active
+    // dot grows with the pulse, strong beat = larger coral dot,
+    // weak beats = gold. Inactive dots stay pale tan.
     for (int i = 0; i < 4; ++i) {
-        int x = 30 + i * 10;
+        int x = 37 + i * 12;
         bool selected_beat = playing && i == beat_index;
         if (selected_beat) {
             uint32_t halo = BlendColor(MET_PANEL, accent,
                                        90 + pulse * 120 / 255);
-            q.Circle(x, 15, 6, halo);
-            q.Circle(x, 15, strong ? 4 : 3, accent);
-            q.Circle(x - 1, 14, 1, WHITE);
+            // Halo ring around a cream core.
+            q.Circle(x, 93, 8, halo);
+            q.Circle(x, 93, 6, MET_PANEL);
+            int r = (i == 0 ? 5 : 4) + pulse / 170;
+            q.Circle(x, 93, r, accent);
+            q.Circle(x - 1, 92, 1, WHITE);
         } else {
-            q.Circle(x, 15, i == 0 ? 3 : 2, 0xEBC9B8);
+            // Cream backing so pale dots stay readable over rings.
+            q.Circle(x, 93, 4, MET_PANEL);
+            q.Circle(x, 93, i == 0 ? 3 : 2,
+                     i == 0 ? 0xE4AC8C : 0xDDB49A);
         }
     }
-
-    // Fine tick arc (tan dots, endpoints slightly larger).
-    for (int i = -6; i <= 6; ++i) {
-        double a = i * 0.115;
-        int x = 45 + static_cast<int>(std::lround(std::sin(a) * 31.0));
-        int y = 30 + static_cast<int>(std::lround(std::cos(a) * 31.0));
-        q.Circle(x, y, (i == -6 || i == 6) ? 2 : 1,
-                 i == 0 ? 0xD9A05B : 0xE8CDB4);
-    }
-
-    double angle = static_cast<double>(angle_millirad) / 1000.0;
-    int bob_x = 45 + static_cast<int>(std::lround(std::sin(angle) * 38.0));
-    int bob_y = 30 + static_cast<int>(std::lround(std::cos(angle) * 38.0));
-
-    // Fine brown rod with a pale rose edge line.
-    q.Line(45, 30, bob_x, bob_y, 0xE8A0B4, 3);
-    q.Line(45, 30, bob_x, bob_y, 0x8A5A3B, 2);
-
-    // Pivot: small brown cap with gold centre.
-    q.Circle(45, 30, 4, 0x8A5A3B);
-    q.Circle(45, 30, 2, MET_WEAK);
-
-    // Bob: coral/gold, gentle pulse halo on the beat, soft highlight.
-    if (playing && pulse > 40) {
-        uint32_t halo = BlendColor(MET_PANEL, accent, pulse * 140 / 255);
-        q.Circle(bob_x, bob_y, 11, halo);
-    }
-    int bob_radius = 8 + (strong ? pulse / 170 : pulse / 255);
-    q.Circle(bob_x, bob_y, bob_radius, accent);
-    q.Circle(bob_x - 2, bob_y - 3, 3, BlendColor(accent, WHITE, 150));
-    q.Circle(bob_x - 3, bob_y - 4, 1, WHITE);
 }
 
 // -----------------------------------------------------------------------------
@@ -2735,7 +2760,7 @@ enum GraphicType {
     GRAPH_CARD_BACK,
     GRAPH_IP,
     GRAPH_CELSIUS,
-    GRAPH_PENDULUM
+    GRAPH_BEAT_RINGS
 };
 
 struct Node {
@@ -3167,8 +3192,8 @@ static void GraphicEvent(lv_event_t* e) {
         DrawCelsius(p);
         break;
 
-    case GRAPH_PENDULUM:
-        DrawPendulum(p, g->a, g->b, g->c);
+    case GRAPH_BEAT_RINGS:
+        DrawBeatRings(p, g->a, g->b, g->c);
         break;
 
     default:
@@ -3802,15 +3827,16 @@ static void RenderWeather(int64_t now) {
 
 // -----------------------------------------------------------------------------
 // 节拍器
-// 0-91 圆环、大摆锤与四拍指示灯
-// 96-131 BPM 数字
+// 0-109 呼吸扩散环 + 中央 BPM 大字 + 四拍圆点
+// 112-131 BPM / 4/4 标注
 // 137-159 操作提示
 // -----------------------------------------------------------------------------
 
 static void RenderMetronome() {
-    // v21: cream background, rose/coral/gold pendulum, deep-brown BPM,
-    // light-brown footer. Beat angle/pulse still interpolated from the
-    // beat clock phase every frame; click sounds unchanged.
+    // v21: cream background, rose ring, coral/gold expanding beat
+    // rings, deep-brown BPM in the centre, light-brown
+    // footer. Ring phase/pulse interpolated from the beat clock
+    // every frame; click sounds unchanged.
     ui.box[0].Put(0, 0, 128, 160, MET_BG);
 
     int64_t us = esp_timer_get_time();
@@ -3819,25 +3845,15 @@ static void RenderMetronome() {
 
     int beat_index = -1;
     int pulse = 0;
-    int angle_millirad = -520;
+    int progress_permille = 0;
 
     if (beat.on) {
         int64_t whole = phase / BeatClock::unit;
         int64_t fraction = phase % BeatClock::unit;
 
         beat_index = static_cast<int>(whole % 4);
-
-        double progress =
-            static_cast<double>(fraction) /
-            static_cast<double>(BeatClock::unit);
-
-        double direction = (whole & 1LL) ? 1.0 : -1.0;
-
-        double angle =
-            direction * 0.72 * std::cos(progress * PI);
-
-        angle_millirad =
-            static_cast<int>(std::lround(angle * 1000.0));
+        progress_permille = static_cast<int>(
+            fraction * 1000 / BeatClock::unit);
 
         int64_t elapsed_us = fraction / beat.bpm;
 
@@ -3851,9 +3867,9 @@ static void RenderMetronome() {
         }
     }
 
-    ui.art[1].Put(19, 1, 90, 90,
-                  GRAPH_PENDULUM,
-                  angle_millirad,
+    ui.art[1].Put(9, 0, 110, 110,
+                  GRAPH_BEAT_RINGS,
+                  progress_permille,
                   beat_index,
                   pulse);
 
@@ -3863,26 +3879,16 @@ static void RenderMetronome() {
     if (!beat.on)
         accent = MET_MUTED;
 
-    // Small rose side ticks that breathe with the beat (no blue bars).
-    for (int i = 0; i < 3; ++i) {
-        int base_height = 3 + i * 3;
-        int extra = pulse * (i + 2) / 80;
-        int height = base_height + extra;
-        int yy = 46 - height / 2;
-        uint32_t color = BlendColor(0xF0D5C2, accent, pulse);
-        ui.box[1 + i].Put(4 + i * 5, yy, 3, height, color, 2);
-        ui.box[4 + i].Put(121 - i * 5, yy, 3, height, color, 2);
-    }
-
+    // BPM large in the centre of the ring (segment digits, unit 4
+    // = 36px tall; ring centre is at y=55).
     char bpm_text[16];
     snprintf(bpm_text, sizeof(bpm_text), "%d", beat.bpm);
 
-    Number(bpm_text, 96, 4,
+    Number(bpm_text, 37, 4,
            beat.on ? MET_TEXT : MET_MUTED,
-           -1, 44);
+           -1, 64);
 
-    ui.text[1].Fit(82, 97, 43, 22, "BPM", accent);
-    ui.text[2].Fit(83, 116, 42, 19, "4/4", MET_MUTED);
+    ui.text[1].Fit(24, 111, 80, 20, "BPM · 4/4", accent);
 
     ui.box[16].Put(6, 136, 116, 1, 0xF0D5C2);
 

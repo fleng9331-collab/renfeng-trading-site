@@ -147,6 +147,7 @@ bool IsFrameName(const char* e) {
         "confident_2", "confident_3", "embarrassed_2", "embarrassed_3",
         "kissy_2", "kissy_3", "delicious_2", "delicious_3",
         "confused_2", "confused_3", "winking_2", "winking_3",
+        "waiting_1", "waiting_2", "waiting_3",
     };
     for (const char* f : kFrames) {
         if (strcmp(e, f) == 0) return true;
@@ -160,7 +161,9 @@ struct FrameSet { const char* base; const char* frames[16]; int count; int perio
 // emotions / 87 asset frames are retained; idle/listening do not use
 // these sets at all (single waiting animation in AnimatorTask).
 const FrameSet kFrameSets[] = {
-    {"neutral", {"neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_2", "neutral_5"}, 8, 1200},
+    // Speaking neutral keeps the gentle head tilt (user-confirmed),
+    // slowed to 900ms/step so it reads as a soft sway, not flicker.
+    {"neutral", {"neutral_2", "neutral_tilt", "neutral_3", "neutral_tilt", "neutral_2", "neutral_tilt2", "neutral_4", "neutral_tilt2", "neutral_2", "neutral_5"}, 10, 900},
     {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
     {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
     {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_3", "greeting"}, 8, 900},
@@ -188,21 +191,42 @@ const FrameSet kFrameSets[] = {
 // v21 single animator (apps animator is OFF). One waiting animation
 // for idle AND listening; rest animation after 5 min idle; speaking
 // keeps the server emotion, slowed, same-family frames only.
-// Waiting frames: neutral_2 = chin-on-hands wide eyes, basically
-// STATIC (user explicitly rejected any sway/rotation, scaling or
-// breathing); neutral_5 = blink. Rotated frames neutral_3/neutral_4
-// exist in assets but are intentionally never referenced here.
+// Waiting pose: chin-on-hands, wide eyes looking at the user, with a
+// gentle slow head tilt -- the user confirmed the soft sway stays
+// (only the metronome must not swing). Multi-frame tilt steps make
+// the motion smooth instead of jumping between two poses:
+//   neutral_2 = 0deg, waiting_1 = -0.6deg, neutral_tilt = -1.25deg,
+//   neutral_3 = -2.5deg, waiting_2 = +0.6deg, neutral_tilt2 = +1.25deg,
+//   neutral_4 = +2.5deg, neutral_blink = half blink,
+//   neutral_5 = eyes closed, neutral = 1px down, waiting_3 = 1px up.
 // SetEmotion(name) looks the frame up by name in the assets index.
 struct TimedFrame { const char* frame; int ms; };
-// Static chin-on-hands, one 300ms blink every ~4.8s. Nothing else.
+// 21-step slow loop, ~13.6s total: tilt left, blink, tilt right,
+// then a gentle 1px bob, back to centre.
 const TimedFrame kWaitCycle[] = {
-    {"neutral_2", 4500}, {"neutral_5", 300},
+    {"neutral_2", 1400},
+    {"waiting_1", 600}, {"neutral_tilt", 600}, {"neutral_3", 900},
+    {"neutral_tilt", 600}, {"waiting_1", 600},
+    {"neutral_2", 800},
+    {"neutral_blink", 180}, {"neutral_5", 280}, {"neutral_blink", 180},
+    {"neutral_2", 800},
+    {"waiting_2", 600}, {"neutral_tilt2", 600}, {"neutral_4", 900},
+    {"neutral_tilt2", 600}, {"waiting_2", 600},
+    {"neutral_2", 1000},
+    {"neutral", 600}, {"neutral_2", 600},
+    {"waiting_3", 600}, {"neutral_2", 600},
 };
-// Rest/bored after 5 minutes idle: slow sleepy loop, 2.5-3.5s/frame.
+constexpr int kWaitCycleCount =
+    static_cast<int>(sizeof(kWaitCycle) / sizeof(kWaitCycle[0]));
+// Rest/bored after 5 minutes idle: slow sleepy loop with in-between
+// frames, 2.5-3.5s per frame.
 const TimedFrame kRestCycle[] = {
     {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
-    {"melancholy_3", 3000}, {"sleepy", 2600},
+    {"sleepy_2", 2600}, {"melancholy_3", 3000},
+    {"melancholy2", 2800}, {"sleepy", 2600},
 };
+constexpr int kRestCycleCount =
+    static_cast<int>(sizeof(kRestCycle) / sizeof(kRestCycle[0]));
 constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes, delivery value
 
 const char* FrameAt(const TimedFrame* cycle, int count, int64_t elapsed_ms) {
@@ -284,7 +308,7 @@ void AnimatorTask(void*) {
         if (idle && now - idle_since >= kRestAfterIdleMs) {
             if (prev_mode != 1) wait_since = now;
             prev_mode = 1;
-            apply(FrameAt(kRestCycle, 4, now - wait_since));
+            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
             continue;
         }
 
@@ -293,7 +317,7 @@ void AnimatorTask(void*) {
         if (prev_mode != 0) wait_since = now;
         prev_mode = 0;
         (void)listening;
-        apply(FrameAt(kWaitCycle, 2, now - wait_since));
+        apply(FrameAt(kWaitCycle, kWaitCycleCount, now - wait_since));
     }
 }
 
