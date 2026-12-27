@@ -220,14 +220,26 @@ constexpr int64_t kBlinkEveryMs = 4600;
 constexpr int64_t kBlinkMs = 220;
 
 struct TimedFrame { const char* frame; int ms; };
-const TimedFrame kRestCycle[] = {
-    {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
-    {"sleepy_2", 2600}, {"melancholy_3", 3000},
-    {"melancholy2", 2800}, {"sleepy", 2600},
+// v26 sleep: ~6 min no interaction -> drowsy (yawn / rub eyes,
+// slow); ~7 min -> fully asleep, hands down, head bowed, eyes
+// closed, ZZZ floating top-right, and she stays asleep (no
+// self-waking cycle). Wake word / any interaction changes device
+// state or opens apps, which resets idle_since below; listening,
+// speaking, music, menu, game and metronome never fall asleep
+// mid-activity because those modes return before this check and
+// keep resetting the idle timer.
+const TimedFrame kDrowsyCycle[] = {
+    {"sleepy", 4000}, {"sleepy_2", 4000},
 };
-constexpr int kRestCycleCount =
-    static_cast<int>(sizeof(kRestCycle) / sizeof(kRestCycle[0]));
-constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes
+constexpr int kDrowsyCycleCount =
+    static_cast<int>(sizeof(kDrowsyCycle) / sizeof(kDrowsyCycle[0]));
+const TimedFrame kSleepCycle[] = {
+    {"sleepy_zzz", 2800}, {"sleepy_zzz2", 2800},
+};
+constexpr int kSleepCycleCount =
+    static_cast<int>(sizeof(kSleepCycle) / sizeof(kSleepCycle[0]));
+constexpr int64_t kDrowsyAfterIdleMs = 360000;  // ~6 minutes
+constexpr int64_t kSleepAfterIdleMs = 420000;   // ~7 minutes
 
 const char* FrameAt(const TimedFrame* cycle, int count, int64_t elapsed_ms) {
     int64_t total = 0;
@@ -357,11 +369,18 @@ void AnimatorTask(void*) {
             continue;
         }
 
-        // Rest after five minutes idle.
-        if (idle && now - idle_since >= kRestAfterIdleMs) {
+        // Drowsy at ~6 min idle, fully asleep from ~7 min, held
+        // until interaction (state change / apps) resets idle.
+        if (idle && now - idle_since >= kDrowsyAfterIdleMs) {
             if (prev_mode != 1) wait_since = now;
             prev_mode = 1;
-            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
+            if (now - idle_since >= kSleepAfterIdleMs) {
+                apply(FrameAt(kSleepCycle, kSleepCycleCount,
+                              now - wait_since));
+            } else {
+                apply(FrameAt(kDrowsyCycle, kDrowsyCycleCount,
+                              now - wait_since));
+            }
             continue;
         }
 
