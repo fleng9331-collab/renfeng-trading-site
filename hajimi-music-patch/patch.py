@@ -193,7 +193,7 @@ if "HAJIMI v15 buttons" not in b:
     handlers = r'''
         // HAJIMI v15 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
         // (press-down, no mute), K3#/GPIO14 stop+re-listen (below),
-        // K4*/GPIO18 short = honey game (v14), long 600ms = app menu.
+        // K4*/GPIO18 short or long 600ms = app menu (v20).
         // Game: up=left, down=right (held), #=start/pause/restart,
         // *=exit. Apps: up/down/#/* routed to hajimi_apps. App/game
         // keys never touch volume or HajimiResetChat. While a water
@@ -227,8 +227,11 @@ if "HAJIMI v15 buttons" not in b:
             hajimi::AppsMoveKey(false, false);
         });
         star_button_.OnClick([]() {
+            // HAJIMI v20: short * opens app menu (no longer honey game);
+            // in apps * = back, in game * = exit.
             if (hajimi::IsAppsActive()) { hajimi::AppsStarKey(); return; }
-            hajimi::ToggleGame();
+            if (hajimi::IsGameActive()) { hajimi::ToggleGame(); return; }
+            hajimi::OpenMenu();
         });
         star_button_.OnLongPress([]() {
             if (!hajimi::IsGameActive() && !hajimi::IsAppsActive()) {
@@ -635,45 +638,50 @@ apply_v18_standby_no_text(ROOT)
 #   1. Hide network_label_/battery_label_/mute_label_ right after creation.
 #   2. Blank the HH:MM SetStatus call in display sources.
 #   3. DIAG prints the relevant lines so the workflow log shows anchors.
-def apply_v19_hide_topbar(root):
-    try:
-        disp_dir = root / "main/display"
-        if not disp_dir.exists():
-            print("WARNING: v19 topbar: main/display not found; skipped")
-            return
-        for f in sorted(disp_dir.rglob("*.cc")):
-            if f.name.startswith("hajimi_"):
-                continue
-            text = read(f)
-            orig = text
-            if "network_label_" in text or "UpdateStatusBar" in text:
-                diag(f"{f.name} topbar anchors", text,
-                     r"(network_label_|battery_label_|mute_label_|"
-                     r"status_bar_|%H:%M|UpdateStatusBar)")
-            if "HAJIMI v19 hide topbar" not in text:
-                for var in ("network_label_", "battery_label_", "mute_label_"):
-                    text, n = re.subn(
-                        rf"(\b{var}\s*=\s*lv_label_create\([^;]*;\n)",
-                        rf"\1    lv_obj_add_flag({var}, LV_OBJ_FLAG_HIDDEN);"
-                        r"  // HAJIMI v19 hide topbar" + "\n",
-                        text, count=1)
-                    if n:
-                        print(f"v19 topbar: {f.name} hid {var}")
-            # Clock: strftime(..., "%H:%M", ...) followed by SetStatus(var)
-            text, n = re.subn(
-                r"(strftime\([^;]*%H:%M[^;]*;[^}]*?)"
-                r"(SetStatus\()\s*\w+\s*(\);)",
-                r'\1\2""\3 /* HAJIMI v19 hide topbar clock */',
-                text, flags=re.S)
-            if n:
-                print(f"v19 topbar: {f.name} blanked HH:MM clock x{n}")
-            if text != orig:
-                write(f, text)
-    except Exception as e:
-        print(f"WARNING: v19 topbar sweep failed ({e!r}); build continues")
+def apply_v20_hide_topbar(root):
+    # v19 bug: lcd_display.cc has TWO SetupUI variants (#if/#else) and
+    # count=1 hid only the first; the board uses the second, so WiFi
+    # stayed. v20 hides top_bar_/status_bar_ containers in ALL
+    # variants and fails the build if anchors are missing.
+    disp_dir = root / "main/display"
+    if not disp_dir.exists():
+        sys.exit("FATAL v20 topbar: main/display not found")
+    hidden = 0
+    for f in sorted(disp_dir.rglob("*.cc")):
+        if f.name.startswith("hajimi_"):
+            continue
+        text = read(f); orig = text
+        if "network_label_" in text or "UpdateStatusBar" in text:
+            diag(f"{f.name} topbar anchors", text,
+                 r"(network_label_|battery_label_|mute_label_|"
+                 r"top_bar_|status_bar_|%H:%M|UpdateStatusBar)")
+        if "HAJIMI v20 hide topbar" not in text:
+            for var in ("top_bar_", "status_bar_", "network_label_",
+                        "battery_label_", "mute_label_",
+                        "status_label_", "notification_label_"):
+                text, n = re.subn(
+                    rf"(\b{var}\s*=\s*lv_(?:label|obj)_create\([^;]*;\n)",
+                    rf"\1    lv_obj_add_flag({var}, LV_OBJ_FLAG_HIDDEN);"
+                    r"  // HAJIMI v20 hide topbar" + "\n", text)
+                hidden += n
+                if n:
+                    print(f"v20 topbar: {f.name} hid {var} x{n}")
+        # Clock: blank HH:MM SetStatus in lvgl_display.cc
+        text, n = re.subn(
+            r"(strftime\([^;]*%H:%M[^;]*;[^}]*?)(SetStatus\()\s*\w+\s*(\);)",
+            r'\1\2""\3 /* HAJIMI v20 hide topbar clock */',
+            text, flags=re.S)
+        if n:
+            print(f"v20 topbar: {f.name} blanked HH:MM clock x{n}")
+        if text != orig:
+            write(f, text)
+    print(f"v20 topbar: total hidden anchors x{hidden}")
+    if hidden < 4:
+        sys.exit(f"FATAL v20 topbar: only {hidden} anchors hidden; "
+                 "check DIAG above")
 
 
-apply_v19_hide_topbar(ROOT)
+apply_v20_hide_topbar(ROOT)
 
 
 # ------------------------------------------------------------- CMake check

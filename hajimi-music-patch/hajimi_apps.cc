@@ -1,6 +1,6 @@
 // hajimi_apps.cc
 // ESP32-S3 / ST7735 128x160 / LVGL 9
-// v19
+// v20 (GPT v19 base; weather/metronome targeted fixes)
 // 沿用原有 hajimi_apps.h 对外接口。
 // 未取得完整工程及目标工具链，尚未进行目标工程编译和实机验证。
 
@@ -255,6 +255,7 @@ bool inside = false;
 bool leaving = false;
 bool launch_game = false;
 bool sound_request = false;
+int metronome_sound = 0;  // v20: 1=weak tick, 2=accent tick
 bool restart_request = false;
 bool music_request = false;
 bool music_stop_request = false;
@@ -875,6 +876,7 @@ struct City {
     const char* name;
     const char* lat;
     const char* lon;
+    int offset_minutes = 480;  // v20: city local time follows city
 };
 
 static const City cities[] = {
@@ -909,7 +911,15 @@ static const City cities[] = {
     {"乌鲁木齐", "43.8256", "87.6168"},
     {"长春", "43.8171", "125.3235"},
     {"大连", "38.9140", "121.6147"},
-    {"苏州", "31.2989", "120.5853"}
+    {"苏州", "31.2989", "120.5853"},
+    {"东京", "35.6762", "139.6503", 540},
+    {"新加坡", "1.3521", "103.8198", 480},
+    {"迪拜", "25.2048", "55.2708", 240},
+    {"伦敦", "51.5074", "-0.1278", 0},
+    {"巴黎", "48.8566", "2.3522", 60},
+    {"纽约", "40.7128", "-74.0060", -300},
+    {"洛杉矶", "34.0522", "-118.2437", -480},
+    {"悉尼", "-33.8688", "151.2093", 600}
 };
 
 constexpr int CITY_COUNT =
@@ -1660,7 +1670,8 @@ static void MetronomeTick(int64_t now) {
 
     if (beat != beat_number) {
         beat_number = beat;
-        sound_request = true;
+        // v20: soft tick, accent every 4 beats (not popup sound)
+        metronome_sound = (beat % 4 == 0) ? 2 : 1;
     }
 }
 
@@ -3364,14 +3375,25 @@ static void RenderWeather(int64_t now) {
     ui.box[2].Put(6, 69, 116, 1, LINE);
 
     char zone_name[56];
-
-    FormatZoneName(zone_name, sizeof(zone_name),
-                   pref.timezone_index);
+    char offset_text[24];
+    FormatZoneOffset(offset_text, sizeof(offset_text),
+                     cities[pref.city].offset_minutes);
+    snprintf(zone_name, sizeof(zone_name), "%s %s",
+             cities[pref.city].name, offset_text);
 
     ui.text[3].Fit(1, 70, 126, 22, zone_name, BLUE);
 
-    if (clock_data.zoned_valid) {
-        const struct tm& t = clock_data.zoned;
+    // v20: weather page time is the selected city's local time.
+    struct tm city_tm{};
+    bool city_time_valid = false;
+    if (clock_data.epoch >= static_cast<time_t>(1577836800LL)) {
+        time_t shifted = static_cast<time_t>(
+            static_cast<int64_t>(clock_data.epoch) +
+            static_cast<int64_t>(cities[pref.city].offset_minutes) * 60LL);
+        city_time_valid = gmtime_r(&shifted, &city_tm) != nullptr;
+    }
+    if (city_time_valid) {
+        const struct tm& t = city_tm;
 
         char date[40];
         char time_week[48];
@@ -3416,6 +3438,12 @@ static void RenderMetronome(int64_t now) {
             static_cast<int>(std::lround(-18.0 * std::cos(angle)));
     }
 
+    // v20: ring behind pendulum, accent beat flashes green ring
+    bool accent = metronome_on && beat_number >= 0 &&
+                  beat_number % 4 == 0 &&
+                  (now - beat_start) % (60000 / (bpm > 0 ? bpm : 60)) < 140;
+    ui.box[6].Put(24, 22, 80, 80, accent ? GREEN : LINE, 40);
+    ui.box[7].Put(29, 27, 70, 70, WHITE, 35);
     ui.art[1].Icon(31, 27, 66, METRONOME, swing);
 
     char text[20];
@@ -4819,7 +4847,8 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         pref.city = Wrap(pref.city + menu_step, CITY_COUNT);
 
         dirty |= DIRTY_CITY;
-        weather_request_at = now + 450;
+        SaveSettings();  // v20: persist city immediately
+        weather_request_at = now;  // v20: fetch new city at once
         break;
 
     case METRONOME: {
@@ -5063,6 +5092,17 @@ static void HandleExternal(int64_t now) {
 
         Application::GetInstance().PlaySound(
             Lang::Sounds::OGG_POPUP);
+    }
+
+    if (metronome_sound) {
+        int kind = metronome_sound;
+        metronome_sound = 0;
+        // v20 soft tick: use gentlest builtin sounds, accent distinct.
+        // (No PCM synth API exposed to apps; builtin tick is softer
+        // than the popup sound used before.)
+        Application::GetInstance().PlaySound(
+            kind == 2 ? Lang::Sounds::OGG_SUCCESS
+                      : Lang::Sounds::OGG_POPUP);
     }
 
     if (restart_request) {

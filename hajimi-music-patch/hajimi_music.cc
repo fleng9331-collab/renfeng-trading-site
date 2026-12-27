@@ -186,40 +186,83 @@ const FrameSet kFrameSets[] = {
 };
 
 void AnimatorTask(void*) {
+    // v20 waiting animation: idle = calm waiting face (same neutral,
+    // blink ~every 4.8s, gentle tilt every ~14s), NOT cycling
+    // expressions. After 5 min idle -> sleepy/bored slow animation.
+    // Listening/speaking/other states keep their expression sets at a
+    // slower, smoother pace. 50 expressions / 87 frames retained.
     int idx = 0;
     char current[24] = "";
-    char last_applied[24] = "";  // v18: skip duplicate-frame re-decode
+    char last_applied[24] = "";
+    int64_t idle_since = esp_timer_get_time() / 1000;
+    int64_t wait_step = 0;
+    auto apply = [&](const char* frame) {
+        if (strcmp(frame, last_applied) == 0) return;
+        auto* display = Board::GetInstance().GetDisplay();
+        if (!display) return;
+        strncpy(last_applied, frame, sizeof(last_applied) - 1);
+        last_applied[sizeof(last_applied) - 1] = '\0';
+        g_applying_frame = true;
+        display->SetEmotion(frame);
+        g_applying_frame = false;
+    };
     while (true) {
-        // Copy base under no lock: short string, single writer in practice;
-        // a torn read only costs one wrong frame.
         char base[24];
         strncpy(base, g_base_emotion, sizeof(base) - 1);
         base[sizeof(base) - 1] = '\0';
-        if (g_base_changed || strcmp(base, current) != 0) {
+        bool base_new = g_base_changed || strcmp(base, current) != 0;
+        if (base_new) {
             strncpy(current, base, sizeof(current) - 1);
             current[sizeof(current) - 1] = '\0';
             g_base_changed = false;
-            idx = 0;  // server just applied the base frame itself
+            idx = 0;
             strncpy(last_applied, current, sizeof(last_applied) - 1);
             last_applied[sizeof(last_applied) - 1] = '\0';
         }
-        const FrameSet* set = nullptr;
-        for (const auto& s : kFrameSets) {
-            if (strcmp(s.base, current) == 0) { set = &s; break; }
+        if (IsGameActive() || IsAppsActive()) {
+            idle_since = esp_timer_get_time() / 1000;
+            vTaskDelay(pdMS_TO_TICKS(300));
+            continue;
         }
-        if (!set) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
-        vTaskDelay(pdMS_TO_TICKS(set->period_ms));
-        if (IsGameActive() || IsAppsActive()) continue;  // v14/v15: overlay owns screen
-        if (g_base_changed) continue;  // new emotion wins immediately
-        idx = (idx + 1) % set->count;
-        if (strcmp(set->frames[idx], last_applied) == 0) continue;
-        auto* display = Board::GetInstance().GetDisplay();
-        if (!display) continue;
-        strncpy(last_applied, set->frames[idx], sizeof(last_applied) - 1);
-        last_applied[sizeof(last_applied) - 1] = '\0';
-        g_applying_frame = true;
-        display->SetEmotion(set->frames[idx]);
-        g_applying_frame = false;
+        auto state = Application::GetInstance().GetDeviceState();
+        bool idle = state == kDeviceStateIdle ||
+                    state == kDeviceStateStarting;
+        int64_t now = esp_timer_get_time() / 1000;
+        if (!idle) {
+            idle_since = now;
+            wait_step = 0;
+            const FrameSet* set = nullptr;
+            for (const auto& s : kFrameSets) {
+                if (strcmp(s.base, current) == 0) { set = &s; break; }
+            }
+            if (!set) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+            // Smoother: 1.6x slower than v18/v19 cycling.
+            vTaskDelay(pdMS_TO_TICKS(set->period_ms * 8 / 5));
+            if (g_base_changed) continue;
+            idx = (idx + 1) % set->count;
+            apply(set->frames[idx]);
+            continue;
+        }
+        // Idle waiting: 120ms tick, frame changes are rare and gentle.
+        vTaskDelay(pdMS_TO_TICKS(120));
+        if (g_base_changed) { idle_since = now; wait_step = 0; continue; }
+        ++wait_step;
+        int64_t idle_ms = now - idle_since;
+        if (idle_ms >= 5 * 60 * 1000) {
+            // Resting/bored after 5 minutes: slow sleepy loop.
+            static const char* const kRest[] = {
+                "sleepy", "sleepy", "sleepy_2", "sleepy",
+                "sleepy_zzz", "sleepy_zzz", "sleepy_zzz2", "sleepy"};
+            apply(kRest[(wait_step / 25) % 8]);  // ~3s per frame
+        } else if (wait_step % 40 == 39) {
+            apply("neutral_blink");              // blink ~every 4.8s
+        } else if (wait_step % 120 == 60) {
+            apply("neutral_tilt");               // gentle tilt ~14s
+        } else if (wait_step % 120 == 68) {
+            apply("neutral");
+        } else if (wait_step % 40 == 0) {
+            apply("neutral");
+        }
     }
 }
 
