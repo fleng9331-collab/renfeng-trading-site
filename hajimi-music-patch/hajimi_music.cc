@@ -156,7 +156,11 @@ bool IsFrameName(const char* e) {
 
 struct FrameSet { const char* base; const char* frames[16]; int count; int period_ms; };
 const FrameSet kFrameSets[] = {
-    {"neutral", {"neutral", "neutral_5", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_3", "neutral", "neutral_5", "neutral", "neutral_4", "neutral", "neutral_tilt", "neutral_tilt2", "neutral_tilt"}, 16, 300},
+    // v19 standby: stay on ONE neutral face, only a brief blink every
+    // ~4.8s (duplicate entries are skipped, no re-decode). Other neutral
+    // variants are different expressions -- cycling them looked like the
+    // face kept switching while idle. They stay in assets for other states.
+    {"neutral", {"neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral", "neutral_blink", "neutral", "neutral", "neutral", "neutral"}, 16, 300},
     {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy", "happy_2", "happy_wave"}, 12, 260},
     {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake", "funny", "laughing_3"}, 10, 240},
     {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_2", "greeting", "greeting_3", "greeting", "happy"}, 12, 280},

@@ -626,6 +626,56 @@ def apply_v18_standby_no_text(root):
 
 apply_v18_standby_no_text(ROOT)
 
+# ------------------------------------------- hide top bar wifi/clock (v19)
+# User: standby shows ONLY the character -- no WiFi icon, no HH:MM clock
+# at the top. WiFi state lives in Settings, time in the Clock app.
+# Stock: network/battery/mute are LVGL labels in lcd_display.cc; the
+# clock is UpdateStatusBar() strftime("%H:%M") -> SetStatus(time_str).
+# Layers, each WARNING-only on missing anchor:
+#   1. Hide network_label_/battery_label_/mute_label_ right after creation.
+#   2. Blank the HH:MM SetStatus call in display sources.
+#   3. DIAG prints the relevant lines so the workflow log shows anchors.
+def apply_v19_hide_topbar(root):
+    try:
+        disp_dir = root / "main/display"
+        if not disp_dir.exists():
+            print("WARNING: v19 topbar: main/display not found; skipped")
+            return
+        for f in sorted(disp_dir.rglob("*.cc")):
+            if f.name.startswith("hajimi_"):
+                continue
+            text = read(f)
+            orig = text
+            if "network_label_" in text or "UpdateStatusBar" in text:
+                diag(f"{f.name} topbar anchors", text,
+                     r"(network_label_|battery_label_|mute_label_|"
+                     r"status_bar_|%H:%M|UpdateStatusBar)")
+            if "HAJIMI v19 hide topbar" not in text:
+                for var in ("network_label_", "battery_label_", "mute_label_"):
+                    text, n = re.subn(
+                        rf"(\b{var}\s*=\s*lv_label_create\([^;]*;\n)",
+                        rf"\1    lv_obj_add_flag({var}, LV_OBJ_FLAG_HIDDEN);"
+                        r"  // HAJIMI v19 hide topbar" + "\n",
+                        text, count=1)
+                    if n:
+                        print(f"v19 topbar: {f.name} hid {var}")
+            # Clock: strftime(..., "%H:%M", ...) followed by SetStatus(var)
+            text, n = re.subn(
+                r"(strftime\([^;]*%H:%M[^;]*;[^}]*?)"
+                r"(SetStatus\()\s*\w+\s*(\);)",
+                r'\1\2""\3 /* HAJIMI v19 hide topbar clock */',
+                text, flags=re.S)
+            if n:
+                print(f"v19 topbar: {f.name} blanked HH:MM clock x{n}")
+            if text != orig:
+                write(f, text)
+    except Exception as e:
+        print(f"WARNING: v19 topbar sweep failed ({e!r}); build continues")
+
+
+apply_v19_hide_topbar(ROOT)
+
+
 # ------------------------------------------------------------- CMake check
 cmake_path = ROOT / "main/CMakeLists.txt"
 cmake = read(cmake_path)

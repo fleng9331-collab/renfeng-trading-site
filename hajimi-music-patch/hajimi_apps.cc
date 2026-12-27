@@ -1,7 +1,8 @@
 // hajimi_apps.cc
 // ESP32-S3 / ST7735 128x160 / LVGL 9
-// 使用现有 hajimi_apps.h 接口。
-// 未取得完整工程、实际字体及资源清单，以下代码未经目标工程编译和实机验证。
+// v19
+// 沿用原有 hajimi_apps.h 对外接口。
+// 未取得完整工程及目标工具链，尚未进行目标工程编译和实机验证。
 
 #include "hajimi_apps.h"
 #include "hajimi_game.h"
@@ -23,6 +24,8 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
+#include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -32,13 +35,11 @@
 #include "display.h"
 #include "settings.h"
 
-// 动画器只能保留一个。
-// 设为 1 时使用本文件的帧序表，需要停用 hajimi_music.cc 原动画任务。
-// 保留 hajimi_music.cc 原动画任务时，将此宏设为 0，避免两个任务争用表情。
-// 帧名需要与实际 assets 一致。本文件不包含图片资源。
-// 当前接口没有读取服务器表情名称的方法，服务器表情仍由原模块接收。
+// 沿用现有动画器配置。
+// 保留 hajimi_music.cc 原动画任务时，将此宏设为 0。
+// 两个动画任务不得同时运行。
 #ifndef HAJIMI_APPS_ANIMATOR
-#define HAJIMI_APPS_ANIMATOR 0  // v18: hajimi_music.cc 87-frame animator is the only animator
+#define HAJIMI_APPS_ANIMATOR 1
 #endif
 
 namespace hajimi {
@@ -49,14 +50,19 @@ constexpr int SH = 160;
 constexpr int TICK_MS = 50;
 constexpr int HOLD_MS = 400;
 constexpr int REPEAT_MS = 145;
+
 constexpr int ITEM_COUNT = 18;
 constexpr int PAGE_SIZE = 4;
-constexpr int PAGE_COUNT = 5;
-constexpr int SETTING_COUNT = 8;
+constexpr int PAGE_COUNT = (ITEM_COUNT + PAGE_SIZE - 1) / PAGE_SIZE;
+
+constexpr int SETTING_COUNT = 9;
+constexpr int SETTING_PAGE_COUNT =
+    (SETTING_COUNT + PAGE_SIZE - 1) / PAGE_SIZE;
 
 constexpr int64_t MINUTE = 60000LL;
 constexpr int64_t WATER_INTERVAL = 45LL * MINUTE;
 constexpr int64_t WATER_SNOOZE = 10LL * MINUTE;
+constexpr int64_t WIFI_CACHE_MS = 1000LL;
 
 constexpr uint32_t BG       = 0xF6F8FC;
 constexpr uint32_t WHITE    = 0xFFFFFF;
@@ -102,7 +108,9 @@ enum App {
     SETTINGS_PAGE,
     MENU,
     ABOUT_PAGE,
-    REBOOT_PAGE
+    REBOOT_PAGE,
+    WIFI_DETAIL_PAGE,
+    TIMEZONE_PAGE
 };
 
 enum Setting {
@@ -111,6 +119,7 @@ enum Setting {
     SET_ALARM,
     SET_MUSIC,
     SET_WIFI,
+    SET_TIMEZONE,
     SET_WAKE,
     SET_ABOUT,
     SET_REBOOT
@@ -134,7 +143,13 @@ static const char* const names[ITEM_COUNT] = {
 
 static const char* const setting_names[SETTING_COUNT] = {
     "音量", "喝水提醒", "闹钟", "本地歌",
-    "无线网络", "唤醒词", "关于", "重启设备"
+    "无线网络", "时钟时区", "唤醒词", "关于",
+    "重启设备"
+};
+
+static const char* const weekday_names[7] = {
+    "星期日", "星期一", "星期二", "星期三",
+    "星期四", "星期五", "星期六"
 };
 
 static int64_t Now() {
@@ -165,6 +180,59 @@ static int Random(int count) {
 }
 
 // -----------------------------------------------------------------------------
+// 时区配置
+// 固定 UTC 偏移，不自动处理夏令时。
+// 时区仅影响时钟和天气显示，不改变系统时区、闹钟及日历。
+// -----------------------------------------------------------------------------
+
+struct TimeZoneEntry {
+    const char* name;
+    int offset_minutes;
+};
+
+static const TimeZoneEntry timezones[] = {
+    {"北京",    480},
+    {"东京",    540},
+    {"新加坡",  480},
+    {"迪拜",    240},
+    {"伦敦",      0},
+    {"巴黎",     60},
+    {"纽约",   -300},
+    {"洛杉矶", -480},
+    {"悉尼",    600}
+};
+
+constexpr int TIMEZONE_COUNT =
+    static_cast<int>(sizeof(timezones) / sizeof(timezones[0]));
+
+constexpr int TIMEZONE_PAGE_COUNT =
+    (TIMEZONE_COUNT + PAGE_SIZE - 1) / PAGE_SIZE;
+
+int timezone_cursor = 0;
+
+static void FormatZoneOffset(char* out, size_t size, int minutes) {
+    int absolute = minutes < 0 ? -minutes : minutes;
+    char sign = minutes < 0 ? '-' : '+';
+
+    if (absolute % 60 == 0) {
+        snprintf(out, size, "UTC%c%d", sign, absolute / 60);
+    } else {
+        snprintf(out, size, "UTC%c%d:%02d",
+                 sign, absolute / 60, absolute % 60);
+    }
+}
+
+static void FormatZoneName(char* out, size_t size, int index) {
+    index = Clamp(index, 0, TIMEZONE_COUNT - 1);
+
+    char offset[24];
+    FormatZoneOffset(offset, sizeof(offset),
+                     timezones[index].offset_minutes);
+
+    snprintf(out, size, "%s %s", timezones[index].name, offset);
+}
+
+// -----------------------------------------------------------------------------
 // 按键及任务通信
 // -----------------------------------------------------------------------------
 
@@ -173,8 +241,10 @@ std::atomic<bool> active{false};
 std::atomic<bool> open_request{false};
 std::atomic<bool> primary_request{false};
 std::atomic<bool> star_request{false};
+
 std::atomic<bool> held[2]{};
 std::atomic<bool> pressed[2]{};
+
 std::atomic<bool> water_pending{false};
 std::atomic<bool> alarm_pending{false};
 std::atomic<int> water_ack{0};
@@ -197,9 +267,12 @@ Display* display = nullptr;
 App current = MENU;
 int selected = 0;
 int setting_selected = 0;
+
 bool setting_edit = false;
+
 int64_t selection_time = 0;
 int64_t music_message_until = 0;
+
 bool music_failed = false;
 
 Notice notice = NOTICE_NONE;
@@ -219,18 +292,20 @@ struct Preferences {
     bool wake = true;
     int counter = 0;
     int city = 0;
+    int timezone_index = 0;
 };
 
 Preferences pref;
 
 enum DirtyFlags {
-    DIRTY_VOLUME  = 1 << 0,
-    DIRTY_WATER   = 1 << 1,
-    DIRTY_ALARM   = 1 << 2,
-    DIRTY_TIME    = 1 << 3,
-    DIRTY_WAKE    = 1 << 4,
-    DIRTY_COUNTER = 1 << 5,
-    DIRTY_CITY    = 1 << 6
+    DIRTY_VOLUME   = 1 << 0,
+    DIRTY_WATER    = 1 << 1,
+    DIRTY_ALARM    = 1 << 2,
+    DIRTY_TIME     = 1 << 3,
+    DIRTY_WAKE     = 1 << 4,
+    DIRTY_COUNTER  = 1 << 5,
+    DIRTY_CITY     = 1 << 6,
+    DIRTY_TIMEZONE = 1 << 7
 };
 
 unsigned dirty = 0;
@@ -246,6 +321,13 @@ static void LoadSettings() {
     pref.wake = s.GetBool("wake_on", true);
     pref.counter = Clamp(s.GetInt("counter", 0), 0, 999999);
     pref.city = s.GetInt("weather_city", 0);
+
+    int zone = s.GetInt("tz_index", 0);
+
+    pref.timezone_index =
+        zone >= 0 && zone < TIMEZONE_COUNT ? zone : 0;
+
+    timezone_cursor = pref.timezone_index;
 }
 
 static void SaveSettings() {
@@ -256,23 +338,123 @@ static void SaveSettings() {
 
     Settings s("hajimi", true);
 
-    // 音量和唤醒词仅保存本地偏好，没有硬件下发接口。
-    if (flags & DIRTY_VOLUME) s.SetInt("volume", pref.volume);
-    if (flags & DIRTY_WATER) s.SetBool("water_on", pref.water);
-    if (flags & DIRTY_ALARM) s.SetBool("alarm_on", pref.alarm);
+    // 音量和唤醒词仅保存本地偏好。
+    if (flags & DIRTY_VOLUME)
+        s.SetInt("volume", pref.volume);
+
+    if (flags & DIRTY_WATER)
+        s.SetBool("water_on", pref.water);
+
+    if (flags & DIRTY_ALARM)
+        s.SetBool("alarm_on", pref.alarm);
 
     if (flags & DIRTY_TIME) {
         s.SetInt("alarm_hour", pref.alarm_hour);
         s.SetInt("alarm_min", pref.alarm_minute);
     }
 
-    if (flags & DIRTY_WAKE) s.SetBool("wake_on", pref.wake);
-    if (flags & DIRTY_COUNTER) s.SetInt("counter", pref.counter);
-    if (flags & DIRTY_CITY) s.SetInt("weather_city", pref.city);
+    if (flags & DIRTY_WAKE)
+        s.SetBool("wake_on", pref.wake);
+
+    if (flags & DIRTY_COUNTER)
+        s.SetInt("counter", pref.counter);
+
+    if (flags & DIRTY_CITY)
+        s.SetInt("weather_city", pref.city);
+
+    if (flags & DIRTY_TIMEZONE)
+        s.SetInt("tz_index", pref.timezone_index);
 }
 
 // -----------------------------------------------------------------------------
-// 表情动画
+// WiFi 状态缓存
+// 仅读取连接信息，不提供网络开关。
+// -----------------------------------------------------------------------------
+
+struct WifiCache {
+    bool connected = false;
+    bool has_ip = false;
+    bool has_rssi = false;
+
+    char ssid[33]{};
+    char ip[16]{};
+
+    int rssi = 0;
+    int64_t next_query = 0;
+};
+
+WifiCache wifi_cache;
+
+char wifi_ssid_lines[32][33]{};
+int wifi_ssid_line_count = 0;
+int wifi_ssid_page = 0;
+bool wifi_ssid_dirty = true;
+
+static void UpdateWifi(int64_t now) {
+    if (!inside || leaving) return;
+
+    if (current != SETTINGS_PAGE &&
+        current != WIFI_DETAIL_PAGE)
+        return;
+
+    if (now < wifi_cache.next_query) return;
+
+    WifiCache fresh{};
+    fresh.next_query = now + WIFI_CACHE_MS;
+
+    wifi_ap_record_t ap{};
+
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        fresh.connected = true;
+
+        size_t capacity = sizeof(fresh.ssid) - 1;
+        size_t bytes = sizeof(ap.ssid);
+
+        if (bytes > capacity) bytes = capacity;
+
+        std::memcpy(fresh.ssid, ap.ssid, bytes);
+        fresh.ssid[bytes] = '\0';
+        fresh.ssid[sizeof(fresh.ssid) - 1] = '\0';
+
+        fresh.rssi = static_cast<int>(ap.rssi);
+        fresh.has_rssi = true;
+
+        esp_netif_t* netif =
+            esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+
+        if (netif) {
+            esp_netif_ip_info_t ip_info{};
+
+            if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK &&
+                ip_info.ip.addr != 0) {
+
+                unsigned char octets[4]{};
+
+                std::memcpy(octets, &ip_info.ip.addr, sizeof(octets));
+
+                snprintf(fresh.ip, sizeof(fresh.ip),
+                         "%u.%u.%u.%u",
+                         static_cast<unsigned>(octets[0]),
+                         static_cast<unsigned>(octets[1]),
+                         static_cast<unsigned>(octets[2]),
+                         static_cast<unsigned>(octets[3]));
+
+                fresh.has_ip = true;
+            }
+        }
+    }
+
+    if (fresh.connected != wifi_cache.connected ||
+        std::strcmp(fresh.ssid, wifi_cache.ssid) != 0) {
+        wifi_ssid_dirty = true;
+        wifi_ssid_page = 0;
+    }
+
+    wifi_cache = fresh;
+}
+
+// -----------------------------------------------------------------------------
+// 原有表情动画
 // -----------------------------------------------------------------------------
 
 #if HAJIMI_APPS_ANIMATOR
@@ -512,7 +694,8 @@ struct Animator {
 
         const EmotionClip& c = clips[clip];
 
-        if (step >= 16 || !c.frames[step]) step = 0;
+        if (step >= 16 || !c.frames[step])
+            step = 0;
 
         const char* frame = c.frames[step];
 
@@ -523,7 +706,8 @@ struct Animator {
 
         ++step;
 
-        if (step >= 16 || !c.frames[step]) step = 0;
+        if (step >= 16 || !c.frames[step])
+            step = 0;
 
         next = now + c.period;
     }
@@ -564,7 +748,6 @@ static void HomeTick(int64_t now) {
         if (state == kDeviceStateListening) {
             animator.Tick(display, "thinking", now);
         } else {
-            // 其他设备状态交还原有语音及服务器表情逻辑。
             animator.Reset();
         }
 #else
@@ -574,16 +757,53 @@ static void HomeTick(int64_t now) {
 }
 
 // -----------------------------------------------------------------------------
-// 时间、日期
+// 时间及日期
+// value 为系统本地时间，供闹钟和日历使用。
+// zoned 为用户选择的固定 UTC 偏移时间，仅供时钟和天气使用。
 // -----------------------------------------------------------------------------
 
 struct ClockData {
     struct tm value{};
+    struct tm zoned{};
+
     bool valid = false;
+    bool zoned_valid = false;
+
+    time_t epoch = 0;
     int64_t next = 0;
 };
 
 ClockData clock_data;
+
+static bool ReasonableYear(const struct tm& t) {
+    return t.tm_year >= 120 && t.tm_year < 300;
+}
+
+static void UpdateZonedClock() {
+    clock_data.zoned_valid = false;
+
+    if (clock_data.epoch < static_cast<time_t>(1577836800LL))
+        return;
+
+    int index = Clamp(pref.timezone_index, 0, TIMEZONE_COUNT - 1);
+
+    int64_t shifted =
+        static_cast<int64_t>(clock_data.epoch) +
+        static_cast<int64_t>(timezones[index].offset_minutes) * 60LL;
+
+    time_t adjusted = static_cast<time_t>(shifted);
+
+    if (static_cast<int64_t>(adjusted) != shifted)
+        return;
+
+    struct tm result{};
+
+    if (gmtime_r(&adjusted, &result) &&
+        ReasonableYear(result)) {
+        clock_data.zoned = result;
+        clock_data.zoned_valid = true;
+    }
+}
 
 static void UpdateClock(int64_t now) {
     if (now < clock_data.next) return;
@@ -593,12 +813,16 @@ static void UpdateClock(int64_t now) {
     time_t t = std::time(nullptr);
     struct tm local{};
 
+    clock_data.epoch = t;
+
     clock_data.valid =
         localtime_r(&t, &local) != nullptr &&
-        local.tm_year >= 120 &&
-        local.tm_year < 300;
+        ReasonableYear(local);
 
-    if (clock_data.valid) clock_data.value = local;
+    if (clock_data.valid)
+        clock_data.value = local;
+
+    UpdateZonedClock();
 }
 
 static int DaysInMonth(int year, int month) {
@@ -608,7 +832,8 @@ static int DaysInMonth(int year, int month) {
     };
 
     if (month == 2 &&
-        ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0))
+        ((year % 4 == 0 && year % 100 != 0) ||
+         year % 400 == 0))
         return 29;
 
     return days[Clamp(month, 1, 12) - 1];
@@ -620,6 +845,7 @@ static int Weekday(int year, int month, int day) {
     };
 
     int y = year;
+
     if (month < 3) --y;
 
     return (y + y / 4 - y / 100 + y / 400 +
@@ -629,6 +855,7 @@ static int Weekday(int year, int month, int day) {
 int calendar_month = 2026 * 12;
 int alarm_field = 0;
 int alarm_last_day = -1;
+
 int64_t alarm_edit_until = 0;
 int64_t water_due = 0;
 
@@ -642,7 +869,6 @@ static void CalendarToday() {
 
 // -----------------------------------------------------------------------------
 // Open-Meteo 天气
-// 没有定位接口，默认北京，天气页可用上下键切换预置城市。
 // -----------------------------------------------------------------------------
 
 struct City {
@@ -708,13 +934,14 @@ struct WeatherJob {
 
 WeatherJob weather_job;
 
-// 0 空闲，1 请求中，2 已完成。
 std::atomic<int> weather_state{0};
 int64_t weather_request_at = 0;
 
 static esp_err_t WeatherEvent(esp_http_client_event_t* event) {
     if (event->event_id != HTTP_EVENT_ON_DATA ||
-        !event->user_data || !event->data || event->data_len <= 0)
+        !event->user_data ||
+        !event->data ||
+        event->data_len <= 0)
         return ESP_OK;
 
     auto* job = static_cast<WeatherJob*>(event->user_data);
@@ -762,7 +989,8 @@ static void FetchWeather() {
     config.user_data = &job;
     config.crt_bundle_attach = esp_crt_bundle_attach;
 
-    esp_http_client_handle_t client = esp_http_client_init(&config);
+    esp_http_client_handle_t client =
+        esp_http_client_init(&config);
 
     if (!client) return;
 
@@ -771,14 +999,18 @@ static void FetchWeather() {
 
     esp_http_client_cleanup(client);
 
-    if (result != ESP_OK || status != 200 ||
-        job.overflow || job.length <= 0)
+    if (result != ESP_OK ||
+        status != 200 ||
+        job.overflow ||
+        job.length <= 0)
         return;
 
     cJSON* json = cJSON_Parse(job.body);
+
     if (!json) return;
 
-    cJSON* data = cJSON_GetObjectItemCaseSensitive(json, "current");
+    cJSON* data =
+        cJSON_GetObjectItemCaseSensitive(json, "current");
 
     if (data) {
         cJSON* temperature =
@@ -792,9 +1024,11 @@ static void FetchWeather() {
             temperature->valuedouble <= 70.0) {
 
             job.temperature =
-                static_cast<int>(std::lround(temperature->valuedouble));
+                static_cast<int>(
+                    std::lround(temperature->valuedouble));
 
-            if (cJSON_IsNumber(code)) job.code = code->valueint;
+            if (cJSON_IsNumber(code))
+                job.code = code->valueint;
         }
     }
 
@@ -813,6 +1047,7 @@ static void WeatherTick(int64_t now) {
 
         weather_cache[i].temperature = weather_job.temperature;
         weather_cache[i].code = weather_job.code;
+
         weather_cache[i].next =
             now + (weather_job.temperature == -999 ? 2 : 20) * MINUTE;
 
@@ -828,27 +1063,85 @@ static void WeatherTick(int64_t now) {
     if (now < cache.next) return;
 
     weather_job.city = pref.city;
+
     weather_state.store(1);
 
     if (xTaskCreate(WeatherTask, "hj_weather", 8192,
                     nullptr, 2, nullptr) != pdPASS) {
+
         weather_state.store(0);
+
+        cache.temperature = -999;
+        cache.code = -1;
         cache.next = now + MINUTE;
     }
 }
 
 static const char* WeatherName(int code) {
-    if (code == 0) return "晴";
-    if (code == 1 || code == 2) return "多云";
-    if (code == 3) return "阴";
-    if (code == 45 || code == 48) return "雾";
-    if (code >= 51 && code <= 57) return "毛毛雨";
-    if (code >= 61 && code <= 67) return "雨";
-    if (code >= 71 && code <= 77) return "雪";
-    if (code >= 80 && code <= 82) return "阵雨";
-    if (code == 85 || code == 86) return "阵雪";
-    if (code >= 95) return "雷雨";
-    return "天气";
+    switch (code) {
+    case 0:
+        return "晴";
+
+    case 1:
+    case 2:
+        return "多云";
+
+    case 3:
+        return "阴";
+
+    case 45:
+    case 48:
+        return "雾";
+
+    case 51:
+    case 53:
+    case 55:
+        return "毛毛雨";
+
+    case 56:
+    case 57:
+    case 66:
+    case 67:
+        return "冻雨";
+
+    case 61:
+        return "小雨";
+
+    case 63:
+        return "中雨";
+
+    case 65:
+        return "大雨";
+
+    case 71:
+        return "小雪";
+
+    case 73:
+        return "中雪";
+
+    case 75:
+        return "大雪";
+
+    case 77:
+        return "雪粒";
+
+    case 80:
+    case 81:
+    case 82:
+        return "阵雨";
+
+    case 85:
+    case 86:
+        return "阵雪";
+
+    case 95:
+    case 96:
+    case 99:
+        return "雷雨";
+
+    default:
+        return nullptr;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -859,6 +1152,7 @@ struct Timer {
     int64_t duration = 0;
     int64_t remaining = 0;
     int64_t start = 0;
+
     bool running = false;
     bool finished = false;
 
@@ -872,7 +1166,9 @@ struct Timer {
 
     int64_t Left(int64_t now) const {
         int64_t left = remaining;
+
         if (running) left -= now - start;
+
         return left > 0 ? left : 0;
     }
 
@@ -882,6 +1178,7 @@ struct Timer {
             running = false;
         } else {
             if (remaining <= 0) remaining = duration;
+
             start = now;
             running = true;
             finished = false;
@@ -894,21 +1191,25 @@ struct Timer {
         remaining = 0;
         running = false;
         finished = true;
+
         return true;
     }
 };
 
 Timer tomato;
 Timer countdown;
+
 bool tomato_rest = false;
 int countdown_minutes = 5;
 
 struct StopwatchData {
     bool running = false;
+
     int64_t start = 0;
     int64_t elapsed = 0;
     int64_t lap = 0;
     int64_t lap_start = 0;
+
     int lap_count = 0;
 
     int64_t Value(int64_t now) const {
@@ -936,8 +1237,10 @@ struct StopwatchData {
 
     void Lap(int64_t now) {
         int64_t total = Value(now);
+
         lap = total - lap_start;
         lap_start = total;
+
         if (lap_count < 999) ++lap_count;
     }
 };
@@ -974,6 +1277,7 @@ struct MemoryData {
     int cards[8]{};
     bool matched[8]{};
     int flip[8]{};
+
     int cursor = 0;
     int first = -1;
     int second = -1;
@@ -989,13 +1293,16 @@ constexpr int SNAKE_MAX = SNAKE_W * SNAKE_H;
 
 struct SnakeData {
     int body[SNAKE_MAX]{};
+
     int length = 3;
     int direction = 1;
     int turn = 0;
     int food = -1;
+
     bool running = false;
     bool over = false;
     bool won = false;
+
     int64_t next = 0;
 };
 
@@ -1040,6 +1347,7 @@ static void ShowNotice(Notice type, int64_t now) {
 
 static void AckWater(bool drank, int64_t now) {
     water_pending.store(false);
+
     water_due = now + (drank ? WATER_INTERVAL : WATER_SNOOZE);
 
     if (notice == NOTICE_WATER)
@@ -1049,6 +1357,7 @@ static void AckWater(bool drank, int64_t now) {
 static void SetWater(bool enabled, int64_t now) {
     pref.water = enabled;
     dirty |= DIRTY_WATER;
+
     AckWater(true, now);
 }
 
@@ -1064,10 +1373,12 @@ static void ReminderTick(int64_t now) {
     if (countdown.Update(now))
         ShowNotice(NOTICE_COUNTDOWN, now);
 
+    // 闹钟继续使用系统本地时间。
     if (clock_data.valid && pref.alarm &&
         now >= alarm_edit_until) {
 
         const struct tm& t = clock_data.value;
+
         int day = (t.tm_year + 1900) * 400 + t.tm_yday;
 
         if (t.tm_hour == pref.alarm_hour &&
@@ -1082,6 +1393,7 @@ static void ReminderTick(int64_t now) {
     if (notice == NOTICE_ALARM &&
         now >= notice_next_sound &&
         now < notice_until) {
+
         sound_request = true;
         notice_next_sound = now + 4000;
     }
@@ -1116,6 +1428,7 @@ static void ResetMemory() {
     for (int i = 7; i > 0; --i) {
         int j = Random(i + 1);
         int temp = memory.cards[i];
+
         memory.cards[i] = memory.cards[j];
         memory.cards[j] = temp;
     }
@@ -1129,8 +1442,10 @@ static void FlipMemory(int64_t now) {
 
     int i = memory.cursor;
 
-    if (memory.hide_at || memory.matched[i] ||
-        memory.first == i || memory.flip[i] != 0)
+    if (memory.hide_at ||
+        memory.matched[i] ||
+        memory.first == i ||
+        memory.flip[i] != 0)
         return;
 
     if (memory.first < 0) {
@@ -1138,16 +1453,20 @@ static void FlipMemory(int64_t now) {
         return;
     }
 
-    if (memory.flip[memory.first] < 4) return;
+    if (memory.flip[memory.first] < 4)
+        return;
 
     memory.second = i;
 
     if (memory.cards[memory.first] == memory.cards[i]) {
         memory.matched[memory.first] = true;
         memory.matched[i] = true;
+
         ++memory.pairs;
+
         memory.first = -1;
         memory.second = -1;
+
         sound_request = true;
     } else {
         memory.hide_at = now + 950;
@@ -1163,7 +1482,8 @@ static void MemoryTick(int64_t now) {
 
     for (int i = 0; i < 8; ++i) {
         bool open = memory.matched[i] ||
-                    i == memory.first || i == memory.second;
+                    i == memory.first ||
+                    i == memory.second;
 
         if (open && memory.flip[i] < 4)
             ++memory.flip[i];
@@ -1182,6 +1502,7 @@ static bool SnakeContains(int position, int count) {
         if (snake.body[i] == position)
             return true;
     }
+
     return false;
 }
 
@@ -1208,9 +1529,11 @@ static void SnakeFood() {
 
 static void ResetSnake() {
     snake = SnakeData{};
+
     snake.body[0] = 44;
     snake.body[1] = 43;
     snake.body[2] = 42;
+
     SnakeFood();
 }
 
@@ -1219,6 +1542,7 @@ static void SnakeTick(int64_t now) {
         return;
 
     int interval = Clamp(340 - (snake.length - 3) * 6, 130, 340);
+
     snake.next = now + interval;
 
     snake.direction = Wrap(snake.direction + snake.turn, 4);
@@ -1234,7 +1558,9 @@ static void SnakeTick(int64_t now) {
     case 3: --x; break;
     }
 
-    if (x < 0 || x >= SNAKE_W || y < 0 || y >= SNAKE_H) {
+    if (x < 0 || x >= SNAKE_W ||
+        y < 0 || y >= SNAKE_H) {
+
         snake.running = false;
         snake.over = true;
         sound_request = true;
@@ -1242,9 +1568,12 @@ static void SnakeTick(int64_t now) {
     }
 
     int next = y * SNAKE_W + x;
+
     bool eating = next == snake.food;
 
-    if (SnakeContains(next, eating ? snake.length : snake.length - 1)) {
+    if (SnakeContains(next,
+                      eating ? snake.length : snake.length - 1)) {
+
         snake.running = false;
         snake.over = true;
         sound_request = true;
@@ -1274,7 +1603,9 @@ static void NewMole(int64_t now) {
     } while (mole_target == previous);
 
     mole_since = now;
-    mole_next = now + Clamp(1800 - mole_score * 35, 750, 1800);
+
+    mole_next =
+        now + Clamp(1800 - mole_score * 35, 750, 1800);
 }
 
 static void MoleTick(int64_t now) {
@@ -1298,7 +1629,9 @@ static void StartDice(int64_t now) {
     dice_end = now + 750;
     dice_next = now;
 
-    int limit = dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999);
+    int limit =
+        dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999);
+
     dice_result = 1 + Random(limit);
 }
 
@@ -1315,6 +1648,7 @@ static void DiceTick(int64_t now) {
     if (now >= dice_next) {
         dice_display = 1 + Random(
             dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999));
+
         dice_next = now + 75;
     }
 }
@@ -1354,6 +1688,11 @@ static void FunctionTick(int64_t now) {
         SnakeTick(now);
         break;
 
+    case SETTINGS_PAGE:
+    case WIFI_DETAIL_PAGE:
+        UpdateWifi(now);
+        break;
+
     default:
         break;
     }
@@ -1361,8 +1700,6 @@ static void FunctionTick(int64_t now) {
 
 // -----------------------------------------------------------------------------
 // LVGL 矢量绘制
-// 所有图案直接使用 LVGL 绘制描述符。
-// 图标统一采用 64x64 设计坐标，最终输出整数像素。
 // -----------------------------------------------------------------------------
 
 struct Pen {
@@ -1395,13 +1732,14 @@ struct Pen {
         d.radius = radius;
         d.border_width = 0;
 
-        lv_area_t a{};
-        a.x1 = x;
-        a.y1 = y;
-        a.x2 = x + w - 1;
-        a.y2 = y + h - 1;
+        lv_area_t area{};
 
-        lv_draw_rect(layer, &d, &a);
+        area.x1 = x;
+        area.y1 = y;
+        area.x2 = x + w - 1;
+        area.y2 = y + h - 1;
+
+        lv_draw_rect(layer, &d, &area);
     }
 
     void Rect(int x, int y, int w, int h,
@@ -1420,8 +1758,13 @@ struct Pen {
 
     void Circle(int x, int y, int r, uint32_t color) const {
         int radius = S(r);
-        RawRect(X(x) - radius, Y(y) - radius,
-                radius * 2, radius * 2, color, radius);
+
+        RawRect(X(x) - radius,
+                Y(y) - radius,
+                radius * 2,
+                radius * 2,
+                color,
+                radius);
     }
 
     void Line(int x1, int y1, int x2, int y2,
@@ -1433,6 +1776,7 @@ struct Pen {
         d.p1.y = Y(y1);
         d.p2.x = X(x2);
         d.p2.y = Y(y2);
+
         d.color = lv_color_hex(color);
         d.width = S(width);
         d.opa = LV_OPA_COVER;
@@ -1444,10 +1788,13 @@ struct Pen {
 
     void Hand(int x, int y, int length,
               int degree, uint32_t color, int width) const {
-        double a = degree * PI / 180.0;
+        double angle = degree * PI / 180.0;
 
-        int dx = static_cast<int>(std::lround(std::sin(a) * length));
-        int dy = static_cast<int>(std::lround(std::cos(a) * length));
+        int dx = static_cast<int>(
+            std::lround(std::sin(angle) * length));
+
+        int dy = static_cast<int>(
+            std::lround(std::cos(angle) * length));
 
         Line(x, y, x + dx, y - dy, color, width);
     }
@@ -1463,7 +1810,8 @@ static void SegmentDigit(const Pen& p,
 
     if (ch == ':') {
         p.RawRect(x, y + h / 4, t, t, color, t / 2);
-        p.RawRect(x, y + 3 * h / 4 - t / 2, t, t, color, t / 2);
+        p.RawRect(x, y + 3 * h / 4 - t / 2,
+                  t, t, color, t / 2);
         return;
     }
 
@@ -1473,55 +1821,62 @@ static void SegmentDigit(const Pen& p,
     }
 
     if (ch == '-') {
-        p.RawRect(x, y + (h - t) / 2, w, t, color, t / 2);
+        p.RawRect(x, y + (h - t) / 2,
+                  w, t, color, t / 2);
         return;
     }
 
     if (ch < '0' || ch > '9') return;
 
-    unsigned m = masks[ch - '0'];
+    unsigned mask = masks[ch - '0'];
 
     int half = h / 2;
     int middle = (h - t) / 2;
     int radius = t > 1 ? t / 2 : 0;
 
-    if (m & 0x01)
+    if (mask & 0x01)
         p.RawRect(x + 1, y, w - 2, t, color, radius);
 
-    if (m & 0x02)
-        p.RawRect(x + w - t, y + 1, t, half - 1, color, radius);
+    if (mask & 0x02)
+        p.RawRect(x + w - t, y + 1,
+                  t, half - 1, color, radius);
 
-    if (m & 0x04)
-        p.RawRect(x + w - t, y + half, t,
-                  h - half - 1, color, radius);
+    if (mask & 0x04)
+        p.RawRect(x + w - t, y + half,
+                  t, h - half - 1, color, radius);
 
-    if (m & 0x08)
-        p.RawRect(x + 1, y + h - t, w - 2, t, color, radius);
+    if (mask & 0x08)
+        p.RawRect(x + 1, y + h - t,
+                  w - 2, t, color, radius);
 
-    if (m & 0x10)
-        p.RawRect(x, y + half, t, h - half - 1, color, radius);
+    if (mask & 0x10)
+        p.RawRect(x, y + half,
+                  t, h - half - 1, color, radius);
 
-    if (m & 0x20)
-        p.RawRect(x, y + 1, t, half - 1, color, radius);
+    if (mask & 0x20)
+        p.RawRect(x, y + 1,
+                  t, half - 1, color, radius);
 
-    if (m & 0x40)
-        p.RawRect(x + 1, y + middle, w - 2, t, color, radius);
+    if (mask & 0x40)
+        p.RawRect(x + 1, y + middle,
+                  w - 2, t, color, radius);
 }
 
 static void DrawDial(const Pen& p, int seconds,
-                     bool second_hand, int cx, int cy, int radius) {
+                     bool second_hand,
+                     int cx, int cy, int radius) {
     p.Circle(cx, cy, radius, INK);
     p.Circle(cx, cy, radius - 3, WHITE);
 
     for (int i = 0; i < 12; ++i) {
-        double a = i * PI / 6.0;
+        double angle = i * PI / 6.0;
         int r = radius - 6;
 
         int x = cx + static_cast<int>(
-            std::lround(std::sin(a) * r));
+            std::lround(std::sin(angle) * r));
 
         int y = cy - static_cast<int>(
-            std::lround(std::cos(a) * r));
+            std::lround(std::cos(angle) * r));
 
         p.Circle(x, y, i % 3 == 0 ? 2 : 1, MUTED);
     }
@@ -1537,7 +1892,8 @@ static void DrawDial(const Pen& p, int seconds,
            minute * 6 + second / 10, BLUE, 3);
 
     if (second_hand)
-        p.Hand(cx, cy, radius * 75 / 100, second * 6, RED, 2);
+        p.Hand(cx, cy, radius * 75 / 100,
+               second * 6, RED, 2);
 
     p.Circle(cx, cy, 3, RED);
 }
@@ -1545,19 +1901,19 @@ static void DrawDial(const Pen& p, int seconds,
 static void DrawSun(const Pen& p, int cx, int cy,
                     int radius, int phase) {
     for (int i = 0; i < 8; ++i) {
-        double a = (i * 45 + phase) * PI / 180.0;
+        double angle = (i * 45 + phase) * PI / 180.0;
 
         int x1 = cx + static_cast<int>(
-            std::lround(std::cos(a) * (radius + 3)));
+            std::lround(std::cos(angle) * (radius + 3)));
 
         int y1 = cy + static_cast<int>(
-            std::lround(std::sin(a) * (radius + 3)));
+            std::lround(std::sin(angle) * (radius + 3)));
 
         int x2 = cx + static_cast<int>(
-            std::lround(std::cos(a) * (radius + 7)));
+            std::lround(std::cos(angle) * (radius + 7)));
 
         int y2 = cy + static_cast<int>(
-            std::lround(std::sin(a) * (radius + 7)));
+            std::lround(std::sin(angle) * (radius + 7)));
 
         p.Line(x1, y1, x2, y2, ORANGE, 3);
     }
@@ -1566,7 +1922,8 @@ static void DrawSun(const Pen& p, int cx, int cy,
     p.Circle(cx, cy, radius - 2, GOLD);
 }
 
-static void DrawCloud(const Pen& p, int x, int y, uint32_t color) {
+static void DrawCloud(const Pen& p,
+                      int x, int y, uint32_t color) {
     p.Rect(x, y + 10, 43, 15, MUTED, 8);
     p.Circle(x + 12, y + 11, 10, MUTED);
     p.Circle(x + 25, y + 8, 13, MUTED);
@@ -1605,14 +1962,18 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
     case HONEY: {
         p.Rect(10, 16, 44, 42, BROWN, 12);
         p.Rect(13, 19, 38, 36, 0xF6AC36, 10);
+
         p.Rect(16, 8, 32, 13, BROWN, 4);
         p.Rect(18, 10, 28, 8, GOLD, 3);
+
         p.Rect(13, 18, 38, 8, 0xFFD868, 4);
         p.Rect(19, 21, 6, 12, 0xFFD868, 3);
         p.Rect(36, 21, 7, 8, 0xFFD868, 3);
+
         p.Circle(32, 40, 11, 0xFFF3CE);
         p.Circle(28, 38, 4, SKY);
         p.Circle(36, 38, 4, SKY);
+
         p.Rect(25, 39, 14, 7, 0xF0992D, 4);
         p.Line(30, 40, 30, 45, BROWN, 2);
         p.Line(35, 40, 35, 45, BROWN, 2);
@@ -1622,14 +1983,17 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
     case TOMATO: {
         p.Circle(24, 35, 20, 0xB94448);
         p.Circle(40, 35, 20, 0xB94448);
+
         p.Circle(24, 34, 18, RED);
         p.Circle(40, 34, 18, RED);
         p.Rect(20, 27, 24, 28, RED, 12);
+
         p.Line(31, 18, 30, 6, GREEN, 5);
         p.Line(31, 17, 18, 11, GREEN, 6);
         p.Line(31, 17, 45, 10, GREEN, 6);
         p.Line(31, 17, 42, 22, GREEN, 5);
         p.Line(31, 17, 21, 23, GREEN, 5);
+
         p.Line(15, 28, 19, 24, 0xFFC4B9, 4);
 
         p.Circle(33, 37, 12, WHITE);
@@ -1664,11 +2028,15 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
                 p.Line(35, 52, 29, 60, GOLD, 5);
             } else if ((code >= 71 && code <= 77) ||
                        code == 85 || code == 86) {
+
                 for (int i = 0; i < 3; ++i)
-                    p.Circle(23 + i * 13, 52 + (i % 2) * 4, 3, SKY);
+                    p.Circle(23 + i * 13,
+                             52 + (i % 2) * 4,
+                             3, SKY);
             } else if (precipitation) {
                 for (int i = 0; i < 3; ++i)
-                    p.Line(26 + i * 12, 48, 22 + i * 12, 57, BLUE, 3);
+                    p.Line(26 + i * 12, 48,
+                           22 + i * 12, 57, BLUE, 3);
             }
         }
         break;
@@ -1682,6 +2050,7 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         for (int y = 10; y <= 53; y += 3) {
             int width = 8 + (y - 10) * 13 / 43;
+
             p.Line(32 - width, y, 32 + width, y, WOOD, 4);
         }
 
@@ -1690,7 +2059,8 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         p.Rect(25, 13, 14, 36, 0xFFF0D8, 3);
 
         for (int i = 0; i < 5; ++i)
-            p.Line(27, 17 + i * 6, 33, 17 + i * 6, MUTED, 1);
+            p.Line(27, 17 + i * 6,
+                   33, 17 + i * 6, MUTED, 1);
 
         p.Line(32, 48, 32 + swing, 8, DARK, 3);
         p.Circle(32 + swing * 3 / 5, 24, 5, RED);
@@ -1699,12 +2069,11 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         break;
     }
 
-    case DICE: {
+    case DICE:
         p.Rect(5, 5, 54, 54, INK, 12);
         p.Rect(8, 8, 48, 48, WHITE, 10);
         DrawPips(p, a < 1 ? 5 : a);
         break;
-    }
 
     case MOLE: {
         int lift = a < 0 ? 24 : Clamp(a, 0, 24);
@@ -1721,8 +2090,10 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
             p.Circle(47, y + 4, 3, 0xEAB292);
 
             p.Rect(13, y, 38, 51 - y, 0xAE7350, 17);
+
             p.Circle(24, y + 12, 3, DARK);
             p.Circle(40, y + 12, 3, DARK);
+
             p.Rect(23, y + 16, 18, 11, 0xF4CBA5, 6);
             p.Circle(32, y + 17, 4, 0x59382C);
             p.Rect(29, y + 22, 6, 5, WHITE, 1);
@@ -1742,7 +2113,9 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         if (height > 0) {
             p.Rect(16, 53 - height, 32, height, SKY, 4);
-            p.Rect(16, 53 - height, 32, Smaller(5, height), BLUE, 3);
+
+            p.Rect(16, 53 - height, 32,
+                   Smaller(5, height), BLUE, 3);
 
             if (height > 15) {
                 p.Circle(24, 46, 3, WHITE);
@@ -1765,8 +2138,13 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         for (int i = 0; i < 12; ++i) {
             double r = i * PI / 6.0;
-            int x = 32 + static_cast<int>(std::lround(std::sin(r) * 17));
-            int y = 36 - static_cast<int>(std::lround(std::cos(r) * 17));
+
+            int x = 32 + static_cast<int>(
+                std::lround(std::sin(r) * 17));
+
+            int y = 36 - static_cast<int>(
+                std::lround(std::cos(r) * 17));
+
             p.Circle(x, y, i % 3 == 0 ? 2 : 1, MUTED);
         }
 
@@ -1794,6 +2172,7 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         for (int y = top; y < 29; y += 2) {
             int w = Larger(1, 29 - y);
+
             p.Line(32 - w, y, 32 + w, y, GOLD, 3);
         }
 
@@ -1801,10 +2180,13 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         for (int y = bottom; y <= 50; y += 2) {
             int w = Smaller(13, 3 + y - bottom);
+
             p.Line(32 - w, y, 32 + w, y, ORANGE, 3);
         }
 
-        if (percent > 0) p.Line(32, 30, 32, 39, GOLD, 2);
+        if (percent > 0)
+            p.Line(32, 30, 32, 39, GOLD, 2);
+
         break;
     }
 
@@ -1820,7 +2202,8 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
             int y = 32 + static_cast<int>(
                 std::lround(std::sin(angle) * radius));
 
-            p.Circle(x, y, 11, i % 2 ? 0xA7D9F7 : 0x9ADDCF);
+            p.Circle(x, y, 11,
+                     i % 2 ? 0xA7D9F7 : 0x9ADDCF);
         }
 
         p.Circle(32, 32, 13, WHITE);
@@ -1828,21 +2211,22 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         break;
     }
 
-    case MEMORY: {
+    case MEMORY:
         p.Rect(6, 8, 34, 44, PURPLE, 6);
         p.Rect(9, 11, 28, 38, LAVENDER, 4);
+
         p.Rect(24, 14, 34, 44, BLUE, 6);
         p.Rect(27, 17, 28, 38, WHITE, 4);
 
         p.Circle(36, 32, 6, PINK);
         p.Circle(46, 32, 6, PINK);
+
         p.Line(33, 35, 41, 44, PINK, 6);
         p.Line(49, 35, 41, 44, PINK, 6);
         p.Line(36, 35, 46, 35, PINK, 6);
         break;
-    }
 
-    case SNAKE: {
+    case SNAKE:
         p.Line(11, 49, 41, 49, GREEN, 12);
         p.Line(41, 49, 41, 32, GREEN, 12);
         p.Line(41, 32, 21, 32, GREEN, 12);
@@ -1850,18 +2234,20 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         p.Line(21, 15, 42, 15, GREEN, 12);
 
         p.Rect(34, 6, 23, 19, 0x25896F, 8);
+
         p.Circle(48, 12, 3, WHITE);
         p.Circle(48, 12, 2, DARK);
+
         p.Line(56, 18, 61, 18, RED, 2);
 
         p.Circle(14, 48, 3, MINT);
         p.Circle(25, 48, 3, MINT);
         p.Circle(40, 38, 3, MINT);
         p.Circle(21, 22, 3, MINT);
+
         p.Circle(53, 47, 6, RED);
         p.Line(53, 41, 56, 37, GREEN, 2);
         break;
-    }
 
     case MOKUGYO: {
         int hit = a < 0 ? 0 : Clamp(a, 0, 12);
@@ -1872,17 +2258,19 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         p.Circle(20, 41, 7, BROWN);
         p.Circle(43, 41, 7, BROWN);
+
         p.Line(20, 41, 43, 41, 0x6C402B, 4);
         p.Line(14, 51, 49, 51, 0xBE7843, 3);
 
         p.Line(26, 13 + hit, 57, 5 + hit, BROWN, 5);
+
         p.Circle(20, 15 + hit, 9, BROWN);
         p.Circle(19, 14 + hit, 7, 0xE1A262);
         p.Circle(17, 12 + hit, 3, 0xF5CD91);
         break;
     }
 
-    case ALARM: {
+    case ALARM:
         p.Circle(15, 14, 11, RED);
         p.Circle(49, 14, 11, RED);
 
@@ -1892,9 +2280,8 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
 
         DrawDial(p, a < 0 ? 25200 : a, false, 32, 34, 24);
         break;
-    }
 
-    case CALENDAR: {
+    case CALENDAR:
         p.Rect(5, 9, 54, 49, INK, 7);
         p.Rect(8, 12, 48, 43, WHITE, 5);
         p.Rect(8, 12, 48, 13, RED, 4);
@@ -1908,11 +2295,11 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
             p.Rect(x, y, 8, 7, i == 4 ? RED : BLUE, 2);
         }
         break;
-    }
 
-    case COUNTER: {
+    case COUNTER:
         p.Rect(16, 4, 32, 12, INK, 6);
         p.Rect(20, 7, 24, 6, SKY, 3);
+
         p.Rect(6, 13, 52, 47, BLUE, 10);
         p.Rect(10, 17, 44, 38, LIGHT, 7);
         p.Rect(14, 21, 36, 16, DARK, 3);
@@ -1925,7 +2312,6 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         p.Circle(32, 46, 7, RED);
         p.Circle(32, 45, 4, 0xFFB9B1);
         break;
-    }
 
     case SETTINGS_PAGE: {
         int rotation = a < 0 ? 0 : a;
@@ -1969,11 +2355,14 @@ enum GraphicType {
     GRAPH_MONTH,
     GRAPH_SNAKE,
     GRAPH_BREATH,
-    GRAPH_CARD_BACK
+    GRAPH_CARD_BACK,
+    GRAPH_IP,
+    GRAPH_CELSIUS
 };
 
 struct Node {
     lv_obj_t* obj = nullptr;
+
     int x = -32768;
     int y = -32768;
     int w = -1;
@@ -1986,8 +2375,10 @@ struct Node {
         obj = label ? lv_label_create(parent) : lv_obj_create(parent);
 
         lv_obj_remove_style_all(obj);
+
         lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+
         lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
 
         lv_obj_set_style_pad_all(obj, 0, 0);
@@ -2004,6 +2395,7 @@ struct Node {
         if (x != nx || y != ny) {
             x = nx;
             y = ny;
+
             lv_obj_set_pos(obj, x, y);
             changed = true;
         }
@@ -2011,12 +2403,14 @@ struct Node {
         if (w != nw || h != nh) {
             w = nw;
             h = nh;
+
             lv_obj_set_size(obj, w, h);
             changed = true;
         }
 
         if (!shown) {
             shown = true;
+
             lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
             changed = true;
         }
@@ -2037,6 +2431,7 @@ struct Node {
 struct Rectangle : Node {
     uint32_t color = 0xFFFFFFFF;
     uint32_t border = 0xFFFFFFFF;
+
     int radius = -1;
     int border_width = -1;
 
@@ -2049,6 +2444,7 @@ struct Rectangle : Node {
 
         if (color != c) {
             color = c;
+
             lv_obj_set_style_bg_color(obj, lv_color_hex(c), 0);
             lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
         }
@@ -2065,6 +2461,7 @@ struct Rectangle : Node {
 
         if (border != bc) {
             border = bc;
+
             lv_obj_set_style_border_color(obj, lv_color_hex(bc), 0);
         }
     }
@@ -2072,9 +2469,27 @@ struct Rectangle : Node {
 
 const lv_font_t* ui_font = nullptr;
 
+static int MeasureText(const char* text, int spacing = 0) {
+    if (!text || !text[0] || !ui_font) return 0;
+
+    lv_point_t size{};
+
+    lv_text_get_size(&size,
+                     text,
+                     ui_font,
+                     spacing,
+                     0,
+                     4096,
+                     LV_TEXT_FLAG_NONE);
+
+    return static_cast<int>(size.x);
+}
+
 struct TextNode : Node {
     std::string text;
+
     uint32_t color = 0xFFFFFFFF;
+
     int zoom = 256;
     int spacing = 0;
 
@@ -2118,14 +2533,31 @@ struct TextNode : Node {
             lv_obj_set_style_text_letter_space(obj, gap, 0);
         }
 
-        // 仅菜单选中时短暂放大，结束后恢复原生字体像素。
         if (zoom != scale || (moved && scale != 256)) {
             zoom = scale;
+
             lv_obj_set_style_transform_pivot_x(obj, nw / 2, 0);
             lv_obj_set_style_transform_pivot_y(obj, height / 2, 0);
+
             lv_obj_set_style_transform_scale_x(obj, scale, 0);
             lv_obj_set_style_transform_scale_y(obj, scale, 0);
         }
+    }
+
+    void Fit(int nx, int ny, int nw, int nh,
+             const char* s, uint32_t c = INK) {
+        if (!s) s = "";
+
+        int gap = spacing;
+
+        if (text != s || w != nw || !shown) {
+            gap = 0;
+
+            while (gap > -2 && MeasureText(s, gap) > nw)
+                --gap;
+        }
+
+        Put(nx, ny, nw, nh, s, c, 256, gap);
     }
 };
 
@@ -2134,6 +2566,7 @@ struct Graphic : Node {
     int a = -9999;
     int b = -9999;
     int c = -9999;
+
     uint32_t color = INK;
 
     void Create(lv_obj_t* parent);
@@ -2151,6 +2584,7 @@ struct Graphic : Node {
             b = pb;
             c = pc;
             color = col;
+
             changed = true;
         }
 
@@ -2165,12 +2599,14 @@ struct Graphic : Node {
 
 uint8_t snake_pixels[SNAKE_MAX]{};
 
-static void DrawMonth(const Pen& p, int year, int month, int today) {
+static void DrawMonth(const Pen& p,
+                      int year, int month, int today) {
     int first = Weekday(year, month, 1);
     int total = DaysInMonth(year, month);
 
     for (int d = 1; d <= total; ++d) {
         int index = first + d - 1;
+
         int col = index % 7;
         int row = index / 7;
 
@@ -2208,8 +2644,8 @@ static void DrawSnakeBoard(const Pen& p) {
 
         int state = snake_pixels[i];
 
-        p.RawRect(x, y, 10, 10, colors[state],
-                  state == 3 ? 5 : 2);
+        p.RawRect(x, y, 10, 10,
+                  colors[state], state == 3 ? 5 : 2);
 
         if (state == 1) {
             p.RawRect(x + 2, y + 2, 2, 2, WHITE, 1);
@@ -2218,11 +2654,56 @@ static void DrawSnakeBoard(const Pen& p) {
     }
 }
 
+static void DrawIpAddress(const Pen& p, int width, int height,
+                          int pair1, int pair2) {
+    char ip[20];
+
+    snprintf(ip, sizeof(ip), "%d.%d.%d.%d",
+             (pair1 >> 8) & 255,
+             pair1 & 255,
+             (pair2 >> 8) & 255,
+             pair2 & 255);
+
+    int total = 0;
+
+    for (const char* s = ip; *s; ++s)
+        total += *s == '.' ? 4 : 8;
+
+    if (total > 0) --total;
+
+    int x = p.ox + (width - total) / 2;
+    int y = p.oy + (height - 14) / 2;
+
+    for (const char* s = ip; *s; ++s) {
+        if (*s == '.') {
+            p.RawRect(x, y + 11, 3, 3, BLUE, 1);
+            x += 4;
+        } else {
+            SegmentDigit(p, x, y, 7, 14, 2, *s, INK);
+            x += 8;
+        }
+    }
+}
+
+static void DrawCelsius(const Pen& p) {
+    int x = p.ox;
+    int y = p.oy;
+
+    p.RawRect(x, y + 1, 6, 6, BLUE, 3);
+    p.RawRect(x + 2, y + 3, 2, 2, BG, 1);
+
+    p.RawRect(x + 7, y + 3, 10, 3, BLUE, 1);
+    p.RawRect(x + 5, y + 5, 3, 10, BLUE, 1);
+    p.RawRect(x + 7, y + 14, 10, 3, BLUE, 1);
+}
+
 static void GraphicEvent(lv_event_t* e) {
     auto* g = static_cast<Graphic*>(lv_event_get_user_data(e));
+
     if (!g || !g->obj) return;
 
     lv_layer_t* layer = lv_event_get_layer(e);
+
     if (!layer) return;
 
     lv_area_t area{};
@@ -2232,9 +2713,12 @@ static void GraphicEvent(lv_event_t* e) {
 
     switch (g->type) {
     case GRAPH_DIGIT:
-        SegmentDigit(p, area.x1, area.y1,
-                     g->w, g->h, g->b,
-                     static_cast<char>(g->a), g->color);
+        SegmentDigit(p,
+                     area.x1, area.y1,
+                     g->w, g->h,
+                     g->b,
+                     static_cast<char>(g->a),
+                     g->color);
         break;
 
     case GRAPH_MONTH:
@@ -2247,18 +2731,21 @@ static void GraphicEvent(lv_event_t* e) {
 
     case GRAPH_BREATH: {
         int radius = g->a;
+
         int x = area.x1 + g->w / 2;
         int y = area.y1 + g->h / 2;
 
         p.RawRect(x - radius, y - radius,
                   radius * 2, radius * 2,
-                  g->b == 2 ? 0x95DCCB : SKY, radius);
+                  g->b == 2 ? 0x95DCCB : SKY,
+                  radius);
 
         int inner = Larger(4, radius - 6);
 
         p.RawRect(x - inner, y - inner,
                   inner * 2, inner * 2,
-                  g->b == 2 ? 0xD9F5EB : 0xDAF0FF, inner);
+                  g->b == 2 ? 0xD9F5EB : 0xDAF0FF,
+                  inner);
 
         p.RawRect(x - 5, y - 5, 10, 10, WHITE, 5);
         break;
@@ -2271,6 +2758,14 @@ static void GraphicEvent(lv_event_t* e) {
         p.Circle(32, 32, 7, WHITE);
         break;
 
+    case GRAPH_IP:
+        DrawIpAddress(p, g->w, g->h, g->a, g->b);
+        break;
+
+    case GRAPH_CELSIUS:
+        DrawCelsius(p);
+        break;
+
     default:
         DrawIcon(p, g->type, g->a, g->b);
         break;
@@ -2279,6 +2774,7 @@ static void GraphicEvent(lv_event_t* e) {
 
 void Graphic::Create(lv_obj_t* parent) {
     Init(parent);
+
     lv_obj_add_event_cb(obj, GraphicEvent,
                         LV_EVENT_DRAW_MAIN, this);
 }
@@ -2303,14 +2799,18 @@ struct Interface {
         if (root) return;
 
         ui_font = lv_obj_get_style_text_font(lv_screen_active(), LV_PART_MAIN);
+
         if (!ui_font) ui_font = LV_FONT_DEFAULT;
 
         root = lv_obj_create(lv_layer_top());
+
         lv_obj_remove_style_all(root);
         lv_obj_set_pos(root, 0, 0);
         lv_obj_set_size(root, SW, SH);
+
         lv_obj_set_style_bg_color(root, lv_color_hex(BG), 0);
         lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+
         lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
@@ -2320,9 +2820,11 @@ struct Interface {
         for (auto& t : text) t.Create(root);
 
         popup = lv_obj_create(lv_layer_top());
+
         lv_obj_remove_style_all(popup);
         lv_obj_set_pos(popup, 4, 29);
         lv_obj_set_size(popup, 120, 102);
+
         lv_obj_set_style_bg_opa(popup, LV_OPA_TRANSP, 0);
         lv_obj_clear_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(popup, LV_OBJ_FLAG_CLICKABLE);
@@ -2373,7 +2875,127 @@ struct Interface {
 Interface ui;
 
 // -----------------------------------------------------------------------------
-// 公用页面组件
+// SSID UTF-8 安全分行
+// 每次网络名称变化后重新计算，长名称可上下翻阅。
+// -----------------------------------------------------------------------------
+
+static int Utf8Length(const unsigned char* s, int remaining) {
+    if (!s || remaining <= 0) return 0;
+
+    unsigned char first = s[0];
+
+    if (first < 0x80) return 1;
+
+    int count = 0;
+
+    if (first >= 0xC2 && first <= 0xDF)
+        count = 2;
+    else if (first >= 0xE0 && first <= 0xEF)
+        count = 3;
+    else if (first >= 0xF0 && first <= 0xF4)
+        count = 4;
+    else
+        return 0;
+
+    if (remaining < count) return 0;
+
+    for (int i = 1; i < count; ++i) {
+        if ((s[i] & 0xC0) != 0x80)
+            return 0;
+    }
+
+    if (count == 3) {
+        if (first == 0xE0 && s[1] < 0xA0) return 0;
+        if (first == 0xED && s[1] >= 0xA0) return 0;
+    }
+
+    if (count == 4) {
+        if (first == 0xF0 && s[1] < 0x90) return 0;
+        if (first == 0xF4 && s[1] >= 0x90) return 0;
+    }
+
+    return count;
+}
+
+static void PrepareWifiSsid() {
+    if (!wifi_ssid_dirty || !ui_font) return;
+
+    wifi_ssid_dirty = false;
+    wifi_ssid_page = 0;
+    wifi_ssid_line_count = 0;
+
+    std::memset(wifi_ssid_lines, 0, sizeof(wifi_ssid_lines));
+
+    if (!wifi_cache.connected || !wifi_cache.ssid[0]) {
+        snprintf(wifi_ssid_lines[0],
+                 sizeof(wifi_ssid_lines[0]), "--");
+
+        wifi_ssid_line_count = 1;
+        return;
+    }
+
+    const unsigned char* bytes =
+        reinterpret_cast<const unsigned char*>(wifi_cache.ssid);
+
+    int length = static_cast<int>(std::strlen(wifi_cache.ssid));
+    int offset = 0;
+    int line = 0;
+    int used = 0;
+
+    while (offset < length && line < 32) {
+        int n = Utf8Length(bytes + offset, length - offset);
+
+        char glyph[5]{};
+
+        if (n <= 0) {
+            glyph[0] = '?';
+            n = 1;
+        } else if (n == 1 &&
+                   (bytes[offset] < 32 || bytes[offset] == 127)) {
+            glyph[0] = ' ';
+        } else {
+            std::memcpy(glyph, bytes + offset,
+                        static_cast<size_t>(n));
+        }
+
+        int glyph_bytes = static_cast<int>(std::strlen(glyph));
+
+        char trial[38]{};
+
+        std::memcpy(trial, wifi_ssid_lines[line],
+                    static_cast<size_t>(used));
+
+        std::memcpy(trial + used, glyph,
+                    static_cast<size_t>(glyph_bytes));
+
+        trial[used + glyph_bytes] = '\0';
+
+        if (used > 0 &&
+            (used + glyph_bytes > 32 || MeasureText(trial) > 122)) {
+            ++line;
+            used = 0;
+
+            if (line >= 32) break;
+        }
+
+        if (used + glyph_bytes <= 32) {
+            std::memcpy(wifi_ssid_lines[line] + used,
+                        glyph,
+                        static_cast<size_t>(glyph_bytes));
+
+            used += glyph_bytes;
+
+            wifi_ssid_lines[line][used] = '\0';
+        }
+
+        offset += n;
+    }
+
+    wifi_ssid_line_count = Clamp(line + 1, 1, 32);
+}
+
+// -----------------------------------------------------------------------------
+// 公共页面组件
 // -----------------------------------------------------------------------------
 
 static void Number(const char* s, int y, int unit,
@@ -2381,8 +3003,8 @@ static void Number(const char* s, int y, int unit,
     if (!s) return;
 
     int length = static_cast<int>(std::strlen(s));
-    if (length <= 0) return;
 
+    if (length <= 0) return;
     if (length > 10) length = 10;
 
     int width = 0;
@@ -2391,11 +3013,16 @@ static void Number(const char* s, int y, int unit,
         width = 0;
 
         for (int i = 0; i < length; ++i) {
-            width += (s[i] == ':' || s[i] == '.') ? unit : unit * 5;
+            width += (s[i] == ':' || s[i] == '.')
+                         ? unit
+                         : unit * 5;
+
             if (i + 1 < length) width += unit;
         }
 
-        if (width <= 124 || unit <= 1) break;
+        if (width <= 124 || unit <= 1)
+            break;
+
         --unit;
     }
 
@@ -2406,7 +3033,9 @@ static void Number(const char* s, int y, int unit,
     for (int i = 0; i < length; ++i) {
         char ch = s[i];
 
-        int w = (ch == ':' || ch == '.') ? unit : unit * 5;
+        int w = (ch == ':' || ch == '.')
+                    ? unit
+                    : unit * 5;
 
         uint32_t digit_color = color;
 
@@ -2414,9 +3043,9 @@ static void Number(const char* s, int y, int unit,
             digit_color = field == part ? PINK : MUTED;
 
         ui.art[10 + i].Put(x, y, w, height,
-                            GRAPH_DIGIT,
-                            static_cast<unsigned char>(ch),
-                            unit, 0, digit_color);
+                           GRAPH_DIGIT,
+                           static_cast<unsigned char>(ch),
+                           unit, 0, digit_color);
 
         if (ch == ':') ++part;
 
@@ -2429,6 +3058,7 @@ static void Header(int icon, const char* title) {
     ui.box[1].Put(0, 25, 128, 1, LINE);
 
     ui.art[0].Icon(3, 1, 24, icon);
+
     ui.text[0].Put(29, 0, 97, 25, title, INK);
 }
 
@@ -2450,22 +3080,29 @@ static void Progress(int y, int percent, uint32_t color) {
 
 static void PageDots(int page, int count, int y) {
     int spacing = 12;
-    int start = (128 - ((count - 1) * spacing + 7)) / 2;
+
+    int start =
+        (128 - ((count - 1) * spacing + 7)) / 2;
 
     for (int i = 0; i < count; ++i) {
         bool chosen = i == page;
 
-        ui.box[10 + i].Put(start + i * spacing, y, 7, 7,
-                           chosen ? BLUE : BG, 4,
-                           chosen ? BLUE : 0x90A9C1, 1);
+        ui.box[10 + i].Put(start + i * spacing,
+                           y, 7, 7,
+                           chosen ? BLUE : BG,
+                           4,
+                           chosen ? BLUE : 0x90A9C1,
+                           1);
     }
 }
 
 static void FormatTimer(char* out, size_t size, int64_t ms) {
     int seconds = static_cast<int>((ms + 999) / 1000);
+
     if (seconds < 0) seconds = 0;
 
-    snprintf(out, size, "%02d:%02d", seconds / 60, seconds % 60);
+    snprintf(out, size, "%02d:%02d",
+             seconds / 60, seconds % 60);
 }
 
 static void FormatStopwatch(char* out, size_t size, int64_t ms) {
@@ -2491,10 +3128,13 @@ static void FormatStopwatch(char* out, size_t size, int64_t ms) {
 
 static void RenderMenu(int64_t now) {
     int page = selected / PAGE_SIZE;
-    int elapsed = Clamp(static_cast<int>(now - selection_time), 0, 300);
+
+    int elapsed =
+        Clamp(static_cast<int>(now - selection_time), 0, 300);
 
     for (int row = 0; row < PAGE_SIZE; ++row) {
         int index = page * PAGE_SIZE + row;
+
         if (index >= ITEM_COUNT) continue;
 
         bool chosen = index == selected;
@@ -2539,14 +3179,15 @@ static void RenderMenu(int64_t now) {
         ui.text[row].Put(40, y + 1, 82, 34,
                          names[index],
                          chosen ? 0x173E67 : INK,
-                         zoom, chosen ? 1 : 0);
+                         zoom,
+                         chosen ? 1 : 0);
     }
 
     PageDots(page, PAGE_COUNT, 151);
 }
 
 // -----------------------------------------------------------------------------
-// 功能页面
+// 番茄钟、倒计时
 // -----------------------------------------------------------------------------
 
 static void RenderTimer(int64_t now, bool is_tomato) {
@@ -2572,9 +3213,12 @@ static void RenderTimer(int64_t now, bool is_tomato) {
 
     ui.art[1].Icon(36, 28, 56,
                    is_tomato ? TOMATO : COUNTDOWN,
-                   is_tomato ? (100 - percent) * 360 / 100 : percent);
+                   is_tomato
+                       ? (100 - percent) * 360 / 100
+                       : percent);
 
     char text[24];
+
     FormatTimer(text, sizeof(text), left);
 
     Number(text, 85, 3, is_tomato ? RED : BLUE);
@@ -2588,59 +3232,173 @@ static void RenderTimer(int64_t now, bool is_tomato) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 时钟
+// 0-25 标题
+// 27-81 表盘、地点、UTC 偏移
+// 85-111 大号数字时间
+// 113-135 日期
+// 137-159 星期
+// -----------------------------------------------------------------------------
+
 static void RenderClock() {
-    char time_text[32];
-    char date_text[48];
-
-    int seconds = 0;
-
-    if (clock_data.valid) {
-        const struct tm& t = clock_data.value;
-
-        seconds = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
-
-        snprintf(time_text, sizeof(time_text), "%02d:%02d:%02d",
-                 t.tm_hour, t.tm_min, t.tm_sec);
-
-        snprintf(date_text, sizeof(date_text), "%d月%d日",
-                 t.tm_mon + 1, t.tm_mday);
-    } else {
-        snprintf(time_text, sizeof(time_text), "--:--:--");
-        snprintf(date_text, sizeof(date_text), "尚未校时");
-    }
-
     Header(CLOCK_PAGE, "时钟");
 
-    ui.art[1].Icon(26, 27, 76, CLOCK_PAGE, seconds);
+    const TimeZoneEntry& zone =
+        timezones[pref.timezone_index];
 
-    Number(time_text, 105, 3, INK);
+    char offset[24];
 
-    Footer(date_text);
+    FormatZoneOffset(offset, sizeof(offset), zone.offset_minutes);
+
+    if (!clock_data.zoned_valid) {
+        ui.text[1].Fit(0, 33, 128, 26, zone.name, INK);
+        ui.text[2].Fit(0, 60, 128, 24, offset, BLUE);
+
+        Number("--:--:--", 89, 3, MUTED);
+
+        ui.text[3].Put(0, 123, 128, 27, "尚未校时", MUTED);
+        return;
+    }
+
+    const struct tm& t = clock_data.zoned;
+
+    int seconds = t.tm_hour * 3600 +
+                  t.tm_min * 60 +
+                  t.tm_sec;
+
+    ui.art[1].Icon(3, 27, 55, CLOCK_PAGE, seconds);
+
+    ui.text[1].Fit(58, 29, 68, 25, zone.name, INK);
+    ui.text[2].Fit(57, 54, 70, 24, offset, BLUE);
+
+    char time_text[32];
+    char date_text[40];
+
+    snprintf(time_text, sizeof(time_text),
+             "%02d:%02d:%02d",
+             t.tm_hour, t.tm_min, t.tm_sec);
+
+    snprintf(date_text, sizeof(date_text),
+             "%04d-%02d-%02d",
+             t.tm_year + 1900,
+             t.tm_mon + 1,
+             t.tm_mday);
+
+    Number(time_text, 85, 3, INK);
+
+    ui.text[3].Fit(0, 113, 128, 23, date_text, BLUE);
+
+    Footer(weekday_names[Clamp(t.tm_wday, 0, 6)]);
 }
+
+// -----------------------------------------------------------------------------
+// 天气
+// 0-24 城市
+// 25-69 天气图标、天气状况、温度
+// 70-91 时区地点
+// 92-113 日期
+// 114-135 时间和星期
+// 137-159 操作提示
+// -----------------------------------------------------------------------------
 
 static void RenderWeather(int64_t now) {
     const WeatherCache& cache = weather_cache[pref.city];
 
-    Header(WEATHER, cities[pref.city].name);
+    ui.box[0].Put(0, 0, 128, 24, WHITE);
+    ui.box[1].Put(0, 24, 128, 1, LINE);
 
-    int phase = static_cast<int>((now / 400) % 6) * 5;
+    ui.text[0].Fit(1, 0, 126, 24,
+                   cities[pref.city].name, INK);
 
-    ui.art[1].Icon(31, 27, 66, WEATHER,
-                   cache.code < 0 ? 2 : cache.code, phase);
+    bool request_running =
+        weather_state.load() != 0 &&
+        weather_job.city == pref.city;
 
-    if (cache.temperature == -999) {
-        ui.text[1].Put(0, 98, 128, 28, "天气暂无", MUTED);
+    bool waiting = request_running || cache.next <= now;
+
+    const char* condition = WeatherName(cache.code);
+
+    if (waiting) {
+        ui.text[1].Put(0, 29, 128, 32, "获取中", BLUE);
+
+        int phase = static_cast<int>((now / 300) % 3);
+
+        for (int i = 0; i < 3; ++i) {
+            ui.box[3 + i].Put(51 + i * 10, 61, 6, 6,
+                              i == phase ? BLUE : LINE, 3);
+        }
+    } else if (cache.temperature == -999) {
+        ui.text[1].Put(0, 30, 128, 34,
+                       "暂无数据", MUTED);
     } else {
-        char text[48];
+        int phase = static_cast<int>((now / 400) % 6) * 5;
 
-        snprintf(text, sizeof(text), "%s %d度",
-                 WeatherName(cache.code), cache.temperature);
+        if (condition) {
+            ui.art[1].Icon(3, 26, 43,
+                           WEATHER, cache.code, phase);
+        }
 
-        ui.text[1].Put(0, 98, 128, 28, text, BLUE);
+        ui.text[1].Fit(47, 25, 79, 22,
+                       condition ? condition : "暂无数据",
+                       INK);
+
+        char temp[24];
+
+        snprintf(temp, sizeof(temp), "%d", cache.temperature);
+
+        // 温度单位采用矢量绘制，避免字库缺失 ℃。
+        int number_width = MeasureText(temp);
+        number_width = Clamp(number_width, 10, 46);
+
+        int start_x = 47 + (79 - number_width - 20) / 2;
+
+        ui.text[2].Fit(start_x, 46, number_width + 2,
+                       23, temp, BLUE);
+
+        ui.art[2].Put(start_x + number_width + 3,
+                      48, 18, 18,
+                      GRAPH_CELSIUS);
+    }
+
+    ui.box[2].Put(6, 69, 116, 1, LINE);
+
+    char zone_name[56];
+
+    FormatZoneName(zone_name, sizeof(zone_name),
+                   pref.timezone_index);
+
+    ui.text[3].Fit(1, 70, 126, 22, zone_name, BLUE);
+
+    if (clock_data.zoned_valid) {
+        const struct tm& t = clock_data.zoned;
+
+        char date[40];
+        char time_week[48];
+
+        snprintf(date, sizeof(date),
+                 "%04d-%02d-%02d",
+                 t.tm_year + 1900,
+                 t.tm_mon + 1,
+                 t.tm_mday);
+
+        snprintf(time_week, sizeof(time_week),
+                 "%02d:%02d %s",
+                 t.tm_hour, t.tm_min,
+                 weekday_names[Clamp(t.tm_wday, 0, 6)]);
+
+        ui.text[4].Fit(1, 92, 126, 22, date, INK);
+        ui.text[5].Fit(1, 114, 126, 22, time_week, INK);
+    } else {
+        ui.text[4].Put(0, 98, 128, 30, "尚未校时", MUTED);
     }
 
     Footer("↑↓城市 #刷新");
 }
+
+// -----------------------------------------------------------------------------
+// 节拍器
+// -----------------------------------------------------------------------------
 
 static void RenderMetronome(int64_t now) {
     Header(METRONOME, "节拍器");
@@ -2648,16 +3406,20 @@ static void RenderMetronome(int64_t now) {
     int swing = -14;
 
     if (metronome_on) {
-        int64_t fraction = ((now - beat_start) * bpm) % 120000;
+        int64_t fraction =
+            ((now - beat_start) * bpm) % 120000;
 
-        double angle = static_cast<double>(fraction) * PI / 60000.0;
+        double angle =
+            static_cast<double>(fraction) * PI / 60000.0;
 
-        swing = static_cast<int>(std::lround(-18.0 * std::cos(angle)));
+        swing =
+            static_cast<int>(std::lround(-18.0 * std::cos(angle)));
     }
 
     ui.art[1].Icon(31, 27, 66, METRONOME, swing);
 
     char text[20];
+
     snprintf(text, sizeof(text), "%d", bpm);
 
     Number(text, 97, 3, metronome_on ? GREEN : INK);
@@ -2666,6 +3428,10 @@ static void RenderMetronome(int64_t now) {
 
     Footer("↑↓调速 #启停");
 }
+
+// -----------------------------------------------------------------------------
+// 骰子抽签
+// -----------------------------------------------------------------------------
 
 static void RenderDice(int64_t now) {
     static const char* const modes[] = {
@@ -2678,6 +3444,7 @@ static void RenderDice(int64_t now) {
 
     if (dice_rolling) {
         static const int positions[] = {-3, 1, 3, 0};
+
         offset = positions[(now / 75) % 4];
     }
 
@@ -2698,11 +3465,16 @@ static void RenderDice(int64_t now) {
     Footer("↑↓切换 #抽取");
 }
 
+// -----------------------------------------------------------------------------
+// 打地鼠
+// -----------------------------------------------------------------------------
+
 static void RenderMole(int64_t now) {
     char title[48];
 
     if (mole_running) {
         int sec = static_cast<int>((mole_end - now + 999) / 1000);
+
         sec = Larger(0, sec);
 
         snprintf(title, sizeof(title), "%d分 %d秒",
@@ -2723,19 +3495,26 @@ static void RenderMole(int64_t now) {
 
         ui.box[2 + i].Put(x, y, 33, 33,
                           chosen ? LIGHT : WHITE,
-                          7, chosen ? BLUE : LINE,
+                          7,
+                          chosen ? BLUE : LINE,
                           chosen ? 2 : 1);
 
         int lift = 0;
 
         if (mole_running && i == mole_target) {
-            int entered = static_cast<int>(now - mole_since);
-            int remaining = static_cast<int>(mole_next - now);
+            int entered =
+                static_cast<int>(now - mole_since);
+
+            int remaining =
+                static_cast<int>(mole_next - now);
 
             lift = Clamp(entered * 24 / 200, 0, 24);
 
-            if (remaining < 150)
-                lift = Smaller(lift, Clamp(remaining * 24 / 150, 0, 24));
+            if (remaining < 150) {
+                lift = Smaller(
+                    lift,
+                    Clamp(remaining * 24 / 150, 0, 24));
+            }
         } else if (!mole_running && i == 4) {
             lift = 24;
         }
@@ -2746,10 +3525,15 @@ static void RenderMole(int64_t now) {
     Footer(mole_running ? "↑↓选择 #打" : "#开始游戏");
 }
 
+// -----------------------------------------------------------------------------
+// 喝水提醒
+// -----------------------------------------------------------------------------
+
 static void RenderWater(int64_t now) {
     Header(WATER, pref.water ? "提醒已开" : "提醒已关");
 
     int wave = static_cast<int>((now / 120) % 12);
+
     if (wave > 6) wave = 12 - wave;
 
     int level = pref.water ? 65 + wave * 2 : 20;
@@ -2760,6 +3544,7 @@ static void RenderWater(int64_t now) {
 
     if (pref.water) {
         int64_t left = water_due - now;
+
         if (left < 0) left = 0;
 
         snprintf(text, sizeof(text), "还有%d分钟",
@@ -2773,15 +3558,22 @@ static void RenderWater(int64_t now) {
     Footer("↓开关 #已喝");
 }
 
+// -----------------------------------------------------------------------------
+// 秒表
+// -----------------------------------------------------------------------------
+
 static void RenderStopwatch(int64_t now) {
     Header(STOPWATCH, "秒表");
 
     int64_t elapsed = stopwatch.Value(now);
-    int degree = static_cast<int>((elapsed % 60000) * 360 / 60000);
+
+    int degree =
+        static_cast<int>((elapsed % 60000) * 360 / 60000);
 
     ui.art[1].Icon(38, 27, 52, STOPWATCH, degree);
 
     char time_text[32];
+
     FormatStopwatch(time_text, sizeof(time_text), elapsed);
 
     Number(time_text, 81, 3, stopwatch.running ? GREEN : INK);
@@ -2789,11 +3581,13 @@ static void RenderStopwatch(int64_t now) {
     char lap_text[48];
 
     if (stopwatch.lap_count > 0) {
-        int seconds = static_cast<int>((stopwatch.lap / 1000) % 6000);
+        int seconds =
+            static_cast<int>((stopwatch.lap / 1000) % 6000);
 
         snprintf(lap_text, sizeof(lap_text),
                  "圈%02d:%02d.%d",
-                 seconds / 60, seconds % 60,
+                 seconds / 60,
+                 seconds % 60,
                  static_cast<int>((stopwatch.lap / 100) % 10));
     } else {
         snprintf(lap_text, sizeof(lap_text), "#启停");
@@ -2804,46 +3598,62 @@ static void RenderStopwatch(int64_t now) {
     Footer("↑清零 ↓记圈");
 }
 
+// -----------------------------------------------------------------------------
+// 呼吸放松
+// -----------------------------------------------------------------------------
+
 static void RenderBreath(int64_t now) {
     Header(BREATH, "呼吸放松");
 
     int t = static_cast<int>((now - breath_start) % 14000);
+
     int radius = 15;
     int seconds = 0;
     int phase = 0;
+
     const char* name = "";
 
     if (t < 4000) {
         phase = 0;
         name = "吸气";
+
         radius = 15 + t * 25 / 4000;
         seconds = (4000 - t + 999) / 1000;
     } else if (t < 6000) {
         phase = 1;
         name = "屏息";
+
         radius = 40;
         seconds = (6000 - t + 999) / 1000;
     } else if (t < 12000) {
         phase = 2;
         name = "呼气";
+
         radius = 40 - (t - 6000) * 25 / 6000;
         seconds = (12000 - t + 999) / 1000;
     } else {
         phase = 3;
         name = "放松";
+
         radius = 15;
         seconds = (14000 - t + 999) / 1000;
     }
 
-    ui.art[1].Put(22, 28, 84, 84, GRAPH_BREATH, radius, phase);
+    ui.art[1].Put(22, 28, 84, 84,
+                  GRAPH_BREATH, radius, phase);
 
     char text[40];
+
     snprintf(text, sizeof(text), "%s %d秒", name, seconds);
 
     ui.text[1].Put(0, 112, 128, 23, text, INK);
 
     Footer("#重新开始");
 }
+
+// -----------------------------------------------------------------------------
+// 记忆翻牌
+// -----------------------------------------------------------------------------
 
 static void RenderMemory() {
     static const int symbols[] = {
@@ -2888,6 +3698,7 @@ static void RenderMemory() {
 
         if (width >= 13) {
             int size = Smaller(23, width - 2);
+
             int ax = x + (27 - size) / 2;
             int ay = y + (45 - size) / 2;
 
@@ -2900,6 +3711,10 @@ static void RenderMemory() {
     Footer(memory.pairs == 4 ? "#再来一次" : "↑↓选牌 #翻");
 }
 
+// -----------------------------------------------------------------------------
+// 贪吃蛇
+// -----------------------------------------------------------------------------
+
 static void UpdateSnakePixels(Graphic& g) {
     uint8_t state[SNAKE_MAX]{};
 
@@ -2910,6 +3725,7 @@ static void UpdateSnakePixels(Graphic& g) {
         state[snake.body[i]] = i == 0 ? 1 : 2;
 
     lv_area_t bounds{};
+
     lv_obj_get_coords(g.obj, &bounds);
 
     for (int i = 0; i < SNAKE_MAX; ++i) {
@@ -2917,13 +3733,14 @@ static void UpdateSnakePixels(Graphic& g) {
 
         snake_pixels[i] = state[i];
 
-        lv_area_t a{};
-        a.x1 = bounds.x1 + (i % SNAKE_W) * 11;
-        a.y1 = bounds.y1 + (i / SNAKE_W) * 11;
-        a.x2 = a.x1 + 9;
-        a.y2 = a.y1 + 9;
+        lv_area_t area{};
 
-        lv_obj_invalidate_area(g.obj, &a);
+        area.x1 = bounds.x1 + (i % SNAKE_W) * 11;
+        area.y1 = bounds.y1 + (i / SNAKE_W) * 11;
+        area.x2 = area.x1 + 9;
+        area.y2 = area.y1 + 9;
+
+        lv_obj_invalidate_area(g.obj, &area);
     }
 }
 
@@ -2933,9 +3750,11 @@ static void RenderSnake() {
     if (snake.won)
         snprintf(title, sizeof(title), "挑战成功");
     else if (snake.over)
-        snprintf(title, sizeof(title), "结束%d分", snake.length - 3);
+        snprintf(title, sizeof(title), "结束%d分",
+                 snake.length - 3);
     else
-        snprintf(title, sizeof(title), "得分%d", snake.length - 3);
+        snprintf(title, sizeof(title), "得分%d",
+                 snake.length - 3);
 
     Header(SNAKE, title);
 
@@ -2955,6 +3774,10 @@ static void RenderSnake() {
            snake.running ? "↑↓转向 #停" : "#开始游戏");
 }
 
+// -----------------------------------------------------------------------------
+// 敲木鱼
+// -----------------------------------------------------------------------------
+
 static void RenderWood(int64_t now) {
     Header(MOKUGYO, "敲木鱼");
 
@@ -2969,6 +3792,7 @@ static void RenderWood(int64_t now) {
     ui.art[1].Icon(27, 27, 74, MOKUGYO, hit);
 
     char text[32];
+
     snprintf(text, sizeof(text), "%d", wood_count);
 
     Number(text, 103, 3, hit > 0 ? ORANGE : BROWN);
@@ -2976,10 +3800,15 @@ static void RenderWood(int64_t now) {
     Footer("#敲击 ↑清零");
 }
 
+// -----------------------------------------------------------------------------
+// 闹钟
+// -----------------------------------------------------------------------------
+
 static void RenderAlarm() {
     Header(ALARM, pref.alarm ? "闹钟已开" : "闹钟已关");
 
-    int seconds = pref.alarm_hour * 3600 + pref.alarm_minute * 60;
+    int seconds =
+        pref.alarm_hour * 3600 + pref.alarm_minute * 60;
 
     ui.art[1].Icon(37, 27, 54, ALARM, seconds);
 
@@ -2996,11 +3825,16 @@ static void RenderAlarm() {
     Footer("↑↓调整 #切换");
 }
 
+// -----------------------------------------------------------------------------
+// 日历
+// -----------------------------------------------------------------------------
+
 static void RenderCalendar() {
     int year = calendar_month / 12;
     int month = calendar_month % 12 + 1;
 
     char text[32];
+
     snprintf(text, sizeof(text), "%04d-%02d", year, month);
 
     Header(CALENDAR, text);
@@ -3017,26 +3851,36 @@ static void RenderCalendar() {
 
     int today = 0;
 
+    // 日历继续使用系统本地时间。
     if (clock_data.valid &&
         year == clock_data.value.tm_year + 1900 &&
-        month == clock_data.value.tm_mon + 1)
+        month == clock_data.value.tm_mon + 1) {
+
         today = clock_data.value.tm_mday;
+    }
 
     ui.art[1].Put(1, 49, 126, 108,
                   GRAPH_MONTH, year, month, today);
 }
 
+// -----------------------------------------------------------------------------
+// 计数器
+// -----------------------------------------------------------------------------
+
 static void RenderCounter(int64_t now) {
     Header(COUNTER, "计数器");
 
     int64_t elapsed = now - counter_changed;
-    int size = elapsed >= 0 && elapsed < 150 ? 62 : 56;
+
+    int size =
+        elapsed >= 0 && elapsed < 150 ? 62 : 56;
 
     ui.art[1].Icon((128 - size) / 2,
                    28 + (62 - size) / 2,
                    size, COUNTER);
 
     char text[32];
+
     snprintf(text, sizeof(text), "%d", pref.counter);
 
     Number(text, 94, pref.counter < 10000 ? 4 : 3,
@@ -3046,7 +3890,7 @@ static void RenderCounter(int64_t now) {
 }
 
 // -----------------------------------------------------------------------------
-// 设置
+// 设置列表
 // -----------------------------------------------------------------------------
 
 static void RenderSettings(int64_t now) {
@@ -3055,6 +3899,7 @@ static void RenderSettings(int64_t now) {
     int angle = static_cast<int>((now / 180) % 9) * 5;
 
     ui.box[0].Put(0, 0, 128, 35, WHITE);
+
     ui.art[0].Icon(3, 1, 32, SETTINGS_PAGE, angle);
 
     const char* title = "设置";
@@ -3063,17 +3908,18 @@ static void RenderSettings(int64_t now) {
         setting_selected == SET_WAKE)
         title = "仅本地保存";
 
-    if (setting_selected == SET_WIFI)
-        title = "状态未接入";
-
     if (setting_selected == SET_MUSIC &&
         now < music_message_until)
         title = music_failed ? "播放失败" : "本地歌";
 
-    ui.text[0].Put(34, 2, 93, 31, title, INK);
+    ui.text[0].Fit(34, 2, 93, 31, title, INK);
 
-    for (int row = 0; row < 4; ++row) {
-        int index = page * 4 + row;
+    for (int row = 0; row < PAGE_SIZE; ++row) {
+        int index = page * PAGE_SIZE + row;
+
+        if (index < 0 || index >= SETTING_COUNT)
+            continue;
+
         int y = 36 + row * 28;
 
         bool chosen = index == setting_selected;
@@ -3083,14 +3929,16 @@ static void RenderSettings(int64_t now) {
 
         ui.box[1 + row].Put(2, y, 124, 26,
                             background, 6,
-                            chosen ? (setting_edit ? PINK : BLUE) : WHITE,
+                            chosen
+                                ? (setting_edit ? PINK : BLUE)
+                                : WHITE,
                             chosen ? 1 : 0);
 
-        ui.text[1 + row].Put(3, y, 69, 26,
+        ui.text[1 + row].Fit(3, y, 68, 26,
                              setting_names[index],
                              chosen ? INK : MUTED);
 
-        char value[32];
+        char value[48]{};
 
         switch (index) {
         case SET_VOLUME:
@@ -3098,11 +3946,13 @@ static void RenderSettings(int64_t now) {
             break;
 
         case SET_WATER:
-            snprintf(value, sizeof(value), "%s", pref.water ? "开" : "关");
+            snprintf(value, sizeof(value), "%s",
+                     pref.water ? "开" : "关");
             break;
 
         case SET_ALARM:
-            snprintf(value, sizeof(value), "%s", pref.alarm ? "开" : "关");
+            snprintf(value, sizeof(value), "%s",
+                     pref.alarm ? "开" : "关");
             break;
 
         case SET_MUSIC:
@@ -3111,13 +3961,18 @@ static void RenderSettings(int64_t now) {
             break;
 
         case SET_WIFI:
-            // 未提供网络状态读取及开关接口。
-            snprintf(value, sizeof(value), "未知");
+            snprintf(value, sizeof(value), "%s",
+                     wifi_cache.connected ? "已连接" : "未连接");
+            break;
+
+        case SET_TIMEZONE:
+            snprintf(value, sizeof(value), "%s",
+                     timezones[pref.timezone_index].name);
             break;
 
         case SET_WAKE:
-            // 仅保存偏好，不下发语音硬件。
-            snprintf(value, sizeof(value), "%s", pref.wake ? "开" : "关");
+            snprintf(value, sizeof(value), "%s",
+                     pref.wake ? "开" : "关");
             break;
 
         case SET_ABOUT:
@@ -3135,24 +3990,181 @@ static void RenderSettings(int64_t now) {
 
         uint32_t color = chosen ? BLUE : MUTED;
 
-        if (index == SET_REBOOT) color = RED;
-        if (index == SET_VOLUME && setting_edit) color = PINK;
+        if (index == SET_REBOOT)
+            color = RED;
 
-        ui.text[5 + row].Put(72, y, 52, 26, value, color);
+        if (index == SET_VOLUME && setting_edit)
+            color = PINK;
+
+        if (index == SET_WIFI)
+            color = wifi_cache.connected ? GREEN : MUTED;
+
+        ui.text[5 + row].Fit(71, y, 54, 26,
+                             value, color);
     }
 
-    PageDots(page, 2, 151);
-
-    // 未提供背光控制接口，不创建亮度调节项。
+    PageDots(page, SETTING_PAGE_COUNT, 151);
 }
+
+// -----------------------------------------------------------------------------
+// WiFi 详情
+// 0-25 网络状态
+// 27-47 SSID 标题
+// 48-89 网络名称，最多两行，可上下翻阅
+// 90-110 IP 标题
+// 111-134 IPv4 地址
+// 137-159 RSSI
+// -----------------------------------------------------------------------------
+
+static void RenderWifiDetail() {
+    PrepareWifiSsid();
+
+    ui.box[0].Put(0, 0, 128, 26, WHITE);
+    ui.box[1].Put(0, 25, 128, 1, LINE);
+
+    ui.text[0].Fit(2, 0, 56, 25, "WiFi", INK);
+
+    ui.text[1].Fit(58, 0, 68, 25,
+                   wifi_cache.connected ? "已连接" : "未连接",
+                   wifi_cache.connected ? GREEN : MUTED);
+
+    int pages = Larger(1, (wifi_ssid_line_count + 1) / 2);
+
+    wifi_ssid_page = Clamp(wifi_ssid_page, 0, pages - 1);
+
+    ui.text[2].Fit(1, 26, 126, 21,
+                   pages > 1 ? "SSID ↑↓" : "SSID",
+                   MUTED);
+
+    ui.box[2].Put(2, 47, 124, 43, WHITE, 6);
+
+    int first = wifi_ssid_page * 2;
+    int second = first + 1;
+
+    if (first < wifi_ssid_line_count) {
+        if (second < wifi_ssid_line_count) {
+            ui.text[3].Fit(3, 47, 122, 21,
+                           wifi_ssid_lines[first], INK);
+
+            ui.text[4].Fit(3, 68, 122, 21,
+                           wifi_ssid_lines[second], INK);
+        } else {
+            ui.text[3].Fit(3, 56, 122, 24,
+                           wifi_ssid_lines[first], INK);
+        }
+    } else {
+        ui.text[3].Put(3, 56, 122, 24, "--", MUTED);
+    }
+
+    ui.text[5].Put(0, 90, 128, 21, "IP", MUTED);
+
+    if (wifi_cache.has_ip) {
+        unsigned int a = 0;
+        unsigned int b = 0;
+        unsigned int c = 0;
+        unsigned int d = 0;
+
+        if (sscanf(wifi_cache.ip, "%u.%u.%u.%u",
+                   &a, &b, &c, &d) == 4 &&
+            a <= 255 && b <= 255 &&
+            c <= 255 && d <= 255) {
+
+            int pair1 = static_cast<int>((a << 8) | b);
+            int pair2 = static_cast<int>((c << 8) | d);
+
+            ui.art[1].Put(2, 111, 124, 23,
+                          GRAPH_IP, pair1, pair2);
+        } else {
+            ui.text[6].Put(0, 111, 128, 23, "--", MUTED);
+        }
+    } else {
+        ui.text[6].Put(0, 111, 128, 23, "--", MUTED);
+    }
+
+    char rssi[40];
+
+    if (wifi_cache.connected && wifi_cache.has_rssi) {
+        snprintf(rssi, sizeof(rssi), "RSSI %d dBm",
+                 wifi_cache.rssi);
+    } else {
+        snprintf(rssi, sizeof(rssi), "RSSI --");
+    }
+
+    ui.box[16].Put(0, 136, 128, 1, LINE);
+
+    ui.text[15].Fit(1, 137, 126, 23, rssi,
+                    wifi_cache.connected ? BLUE : MUTED);
+}
+
+// -----------------------------------------------------------------------------
+// 时区选择
+// -----------------------------------------------------------------------------
+
+static void RenderTimeZone() {
+    int page = timezone_cursor / PAGE_SIZE;
+
+    ui.box[0].Put(0, 0, 128, 35, WHITE);
+
+    ui.art[0].Icon(3, 2, 30, CLOCK_PAGE,
+                   clock_data.zoned_valid
+                       ? clock_data.zoned.tm_hour * 3600 +
+                         clock_data.zoned.tm_min * 60 +
+                         clock_data.zoned.tm_sec
+                       : -1);
+
+    ui.text[0].Put(34, 2, 92, 31, "时钟时区", INK);
+
+    for (int row = 0; row < PAGE_SIZE; ++row) {
+        int index = page * PAGE_SIZE + row;
+
+        if (index < 0 || index >= TIMEZONE_COUNT)
+            continue;
+
+        int y = 36 + row * 28;
+
+        bool chosen = index == timezone_cursor;
+        bool saved = index == pref.timezone_index;
+
+        ui.box[1 + row].Put(2, y, 124, 26,
+                            chosen ? LIGHT : WHITE,
+                            6,
+                            chosen ? BLUE : WHITE,
+                            chosen ? 1 : 0);
+
+        if (saved)
+            ui.box[5 + row].Put(4, y + 6, 3, 14, GREEN, 2);
+
+        char offset[24];
+
+        FormatZoneOffset(offset, sizeof(offset),
+                         timezones[index].offset_minutes);
+
+        ui.text[1 + row].Fit(7, y, 55, 26,
+                             timezones[index].name,
+                             chosen ? INK : MUTED);
+
+        ui.text[5 + row].Fit(62, y, 62, 26,
+                             offset,
+                             chosen ? BLUE : MUTED);
+    }
+
+    PageDots(page, TIMEZONE_PAGE_COUNT, 151);
+}
+
+// -----------------------------------------------------------------------------
+// 关于和重启
+// -----------------------------------------------------------------------------
 
 static void RenderAbout() {
     Header(SETTINGS_PAGE, "关于");
 
     ui.art[1].Icon(39, 29, 50, SETTINGS_PAGE);
 
-    ui.text[1].Put(0, 81, 128, 24, "版本 v18", BLUE);
-    ui.text[2].Put(0, 106, 128, 24, "128x160", INK);
+    ui.text[1].Put(0, 81, 128, 24,
+                   "版本 v19", BLUE);
+
+    ui.text[2].Put(0, 106, 128, 24,
+                   "128x160", INK);
 
     Footer("ESP32-S3");
 }
@@ -3162,10 +4174,15 @@ static void RenderReboot() {
 
     ui.art[1].Icon(35, 30, 58, SETTINGS_PAGE);
 
-    ui.text[1].Put(0, 94, 128, 28, "确认重启吗", RED);
+    ui.text[1].Put(0, 94, 128, 28,
+                   "确认重启吗", RED);
 
     Footer("#确认重启");
 }
+
+// -----------------------------------------------------------------------------
+// 页面渲染分发
+// -----------------------------------------------------------------------------
 
 static void RenderPage(int64_t now) {
     switch (current) {
@@ -3241,6 +4258,14 @@ static void RenderPage(int64_t now) {
         RenderSettings(now);
         break;
 
+    case WIFI_DETAIL_PAGE:
+        RenderWifiDetail();
+        break;
+
+    case TIMEZONE_PAGE:
+        RenderTimeZone();
+        break;
+
     case ABOUT_PAGE:
         RenderAbout();
         break;
@@ -3249,12 +4274,16 @@ static void RenderPage(int64_t now) {
         RenderReboot();
         break;
 
-    default:
+    case HONEY:
         break;
     }
 
     ui.Finish();
 }
+
+// -----------------------------------------------------------------------------
+// 弹窗
+// -----------------------------------------------------------------------------
 
 static void RenderNotice(int64_t now) {
     if (notice == NOTICE_NONE) {
@@ -3265,6 +4294,7 @@ static void RenderNotice(int64_t now) {
     ui.ShowPopup(true);
 
     int icon = ALARM;
+
     const char* title = "";
     const char* help = "#知道了";
 
@@ -3325,6 +4355,7 @@ static bool SyncUI(int64_t now) {
     if (!display) return false;
 
     DisplayLockGuard lock(display);
+
     if (!lock) return false;
 
     if (!ui.root) ui.Create();
@@ -3372,6 +4403,7 @@ static void EnterMenu(int64_t now) {
     current = MENU;
     selected = 0;
     selection_time = now;
+
     setting_edit = false;
     leaving = false;
     launch_game = false;
@@ -3387,10 +4419,12 @@ static void FinishExit() {
     launch_game = false;
     leaving = false;
     inside = false;
+
     metronome_on = false;
     mole_running = false;
     snake.running = false;
     dice_rolling = false;
+
     setting_edit = false;
 
     ResetKeys();
@@ -3441,7 +4475,12 @@ static void StartApp(int index, int64_t now) {
     selection_time = now;
 
     switch (current) {
+    case CLOCK_PAGE:
+        UpdateZonedClock();
+        break;
+
     case WEATHER:
+        UpdateZonedClock();
         weather_request_at = now + 200;
         break;
 
@@ -3487,6 +4526,7 @@ static void StartApp(int index, int64_t now) {
     case SETTINGS_PAGE:
         setting_selected = 0;
         setting_edit = false;
+        wifi_ssid_page = 0;
         break;
 
     default:
@@ -3500,7 +4540,25 @@ static void BackAction(int64_t now) {
         return;
     }
 
-    if (current == ABOUT_PAGE || current == REBOOT_PAGE) {
+    if (current == TIMEZONE_PAGE) {
+        timezone_cursor = pref.timezone_index;
+        current = SETTINGS_PAGE;
+        setting_selected = SET_TIMEZONE;
+        setting_edit = false;
+        return;
+    }
+
+    if (current == WIFI_DETAIL_PAGE) {
+        current = SETTINGS_PAGE;
+        setting_selected = SET_WIFI;
+        setting_edit = false;
+        wifi_ssid_page = 0;
+        return;
+    }
+
+    if (current == ABOUT_PAGE ||
+        current == REBOOT_PAGE) {
+
         current = SETTINGS_PAGE;
         setting_edit = false;
         return;
@@ -3511,10 +4569,17 @@ static void BackAction(int64_t now) {
         return;
     }
 
-    if (current == METRONOME) metronome_on = false;
-    if (current == DICE) dice_rolling = false;
-    if (current == MOLE) mole_running = false;
-    if (current == SNAKE) snake.running = false;
+    if (current == METRONOME)
+        metronome_on = false;
+
+    if (current == DICE)
+        dice_rolling = false;
+
+    if (current == MOLE)
+        mole_running = false;
+
+    if (current == SNAKE)
+        snake.running = false;
 
     current = MENU;
     selection_time = now;
@@ -3522,7 +4587,7 @@ static void BackAction(int64_t now) {
 }
 
 // -----------------------------------------------------------------------------
-// 按键处理
+// 设置确认键
 // -----------------------------------------------------------------------------
 
 static void SettingsPrimary(int64_t now) {
@@ -3549,7 +4614,16 @@ static void SettingsPrimary(int64_t now) {
         break;
 
     case SET_WIFI:
-        // 无网络控制接口。
+        setting_edit = false;
+        wifi_ssid_page = 0;
+        wifi_ssid_dirty = true;
+        current = WIFI_DETAIL_PAGE;
+        break;
+
+    case SET_TIMEZONE:
+        setting_edit = false;
+        timezone_cursor = pref.timezone_index;
+        current = TIMEZONE_PAGE;
         break;
 
     case SET_WAKE:
@@ -3570,6 +4644,10 @@ static void SettingsPrimary(int64_t now) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 确认键处理
+// -----------------------------------------------------------------------------
+
 static void PrimaryAction(int64_t now) {
     switch (current) {
     case MENU:
@@ -3583,6 +4661,10 @@ static void PrimaryAction(int64_t now) {
         }
 
         tomato.Toggle(now);
+        break;
+
+    case CLOCK_PAGE:
+        UpdateZonedClock();
         break;
 
     case WEATHER:
@@ -3606,10 +4688,12 @@ static void PrimaryAction(int64_t now) {
             mole_finished = false;
             mole_score = 0;
             mole_end = now + 30000;
+
             NewMole(now);
         } else if (mole_pos == mole_target) {
             ++mole_score;
             sound_request = true;
+
             NewMole(now);
         } else if (mole_score > 0) {
             --mole_score;
@@ -3646,6 +4730,7 @@ static void PrimaryAction(int64_t now) {
 
     case MOKUGYO:
         if (wood_count < 999999) ++wood_count;
+
         wood_hit = now;
         sound_request = true;
         break;
@@ -3668,6 +4753,29 @@ static void PrimaryAction(int64_t now) {
         SettingsPrimary(now);
         break;
 
+    case WIFI_DETAIL_PAGE:
+        current = SETTINGS_PAGE;
+        setting_selected = SET_WIFI;
+        setting_edit = false;
+        wifi_ssid_page = 0;
+        break;
+
+    case TIMEZONE_PAGE:
+        timezone_cursor =
+            Clamp(timezone_cursor, 0, TIMEZONE_COUNT - 1);
+
+        if (pref.timezone_index != timezone_cursor) {
+            pref.timezone_index = timezone_cursor;
+            dirty |= DIRTY_TIMEZONE;
+        }
+
+        UpdateZonedClock();
+
+        current = SETTINGS_PAGE;
+        setting_selected = SET_TIMEZONE;
+        setting_edit = false;
+        break;
+
     case ABOUT_PAGE:
         current = SETTINGS_PAGE;
         break;
@@ -3676,10 +4784,14 @@ static void PrimaryAction(int64_t now) {
         restart_request = true;
         break;
 
-    default:
+    case HONEY:
         break;
     }
 }
+
+// -----------------------------------------------------------------------------
+// 上下键处理
+// -----------------------------------------------------------------------------
 
 static void MoveAction(bool up, bool repeating, int64_t now) {
     int menu_step = up ? -1 : 1;
@@ -3705,12 +4817,14 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
 
     case WEATHER:
         pref.city = Wrap(pref.city + menu_step, CITY_COUNT);
+
         dirty |= DIRTY_CITY;
         weather_request_at = now + 450;
         break;
 
     case METRONOME: {
         int old_bpm = bpm;
+
         bpm = Clamp(bpm + value_step, 40, 200);
 
         if (metronome_on && bpm != old_bpm) {
@@ -3735,7 +4849,8 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         if (repeating) break;
 
         if (up) {
-            if (pref.water) AckWater(false, now);
+            if (pref.water)
+                AckWater(false, now);
         } else {
             SetWater(!pref.water, now);
         }
@@ -3765,34 +4880,45 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         break;
 
     case SNAKE:
-        if (!repeating && snake.running &&
-            !snake.over && snake.turn == 0) {
+        if (!repeating &&
+            snake.running &&
+            !snake.over &&
+            snake.turn == 0) {
+
             snake.turn = up ? -1 : 1;
         }
         break;
 
     case MOKUGYO:
-        if (up && !repeating) wood_count = 0;
+        if (up && !repeating)
+            wood_count = 0;
         break;
 
     case ALARM:
-        if (alarm_field == 0)
-            pref.alarm_hour = Wrap(pref.alarm_hour + value_step, 24);
-        else
-            pref.alarm_minute = Wrap(pref.alarm_minute + value_step, 60);
+        if (alarm_field == 0) {
+            pref.alarm_hour =
+                Wrap(pref.alarm_hour + value_step, 24);
+        } else {
+            pref.alarm_minute =
+                Wrap(pref.alarm_minute + value_step, 60);
+        }
 
         dirty |= DIRTY_TIME;
         alarm_edit_until = now + 2000;
         break;
 
     case CALENDAR:
-        calendar_month = Clamp(calendar_month + menu_step,
-                               2000 * 12, 2099 * 12 + 11);
+        calendar_month =
+            Clamp(calendar_month + menu_step,
+                  2000 * 12,
+                  2099 * 12 + 11);
         break;
 
     case COUNTER: {
         int old = pref.counter;
-        pref.counter = Clamp(pref.counter + value_step, 0, 999999);
+
+        pref.counter =
+            Clamp(pref.counter + value_step, 0, 999999);
 
         if (old != pref.counter) {
             dirty |= DIRTY_COUNTER;
@@ -3804,7 +4930,9 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
     case SETTINGS_PAGE:
         if (setting_edit && setting_selected == SET_VOLUME) {
             int old = pref.volume;
-            pref.volume = Clamp(pref.volume + value_step, 0, 100);
+
+            pref.volume =
+                Clamp(pref.volume + value_step, 0, 100);
 
             if (old != pref.volume)
                 dirty |= DIRTY_VOLUME;
@@ -3814,10 +4942,33 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         }
         break;
 
-    default:
+    case WIFI_DETAIL_PAGE: {
+        int pages =
+            Larger(1, (wifi_ssid_line_count + 1) / 2);
+
+        if (pages > 1)
+            wifi_ssid_page =
+                Wrap(wifi_ssid_page + menu_step, pages);
+        break;
+    }
+
+    case TIMEZONE_PAGE:
+        timezone_cursor =
+            Wrap(timezone_cursor + menu_step, TIMEZONE_COUNT);
+        break;
+
+    case CLOCK_PAGE:
+    case BREATH:
+    case ABOUT_PAGE:
+    case REBOOT_PAGE:
+    case HONEY:
         break;
     }
 }
+
+// -----------------------------------------------------------------------------
+// 按键事件和长按连发
+// -----------------------------------------------------------------------------
 
 static void HandleInput(int64_t now) {
     if (notice != NOTICE_NONE) {
@@ -3857,14 +5008,16 @@ static void HandleInput(int64_t now) {
         if (first) {
             MoveAction(i == 0, false, now);
             repeat_at[i] = now + HOLD_MS;
-        } else if (down && repeat_at[i] > 0 &&
+        } else if (down &&
+                   repeat_at[i] > 0 &&
                    now >= repeat_at[i]) {
 
             MoveAction(i == 0, true, now);
             repeat_at[i] = now + REPEAT_MS;
         }
 
-        if (!down) repeat_at[i] = 0;
+        if (!down)
+            repeat_at[i] = 0;
     }
 
     if (primary_request.exchange(false)) {
@@ -3895,6 +5048,7 @@ static void HandleExternal(int64_t now) {
         music_request = false;
 
         std::string result;
+
         PlayLocalSong(&result);
 
         local_song_playing = IsLocalSongPlaying();
@@ -3906,7 +5060,9 @@ static void HandleExternal(int64_t now) {
 
     if (sound_request) {
         sound_request = false;
-        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+
+        Application::GetInstance().PlaySound(
+            Lang::Sounds::OGG_POPUP);
     }
 
     if (restart_request) {
@@ -3955,8 +5111,10 @@ static void AppsTask(void*) {
         UpdateClock(now);
 
         if (open_request.exchange(false)) {
-            if (!inside && !IsGameActive() &&
+            if (!inside &&
+                !IsGameActive() &&
                 notice != NOTICE_ALARM) {
+
                 EnterMenu(now);
             }
         }
@@ -4007,6 +5165,11 @@ void AppsInit() {
 
     pref.city = Clamp(pref.city, 0, CITY_COUNT - 1);
 
+    pref.timezone_index =
+        Clamp(pref.timezone_index, 0, TIMEZONE_COUNT - 1);
+
+    timezone_cursor = pref.timezone_index;
+
     int64_t now = Now();
 
     water_due = now + WATER_INTERVAL;
@@ -4022,6 +5185,11 @@ void AppsInit() {
 
     clear_home = true;
 
+    wifi_cache = WifiCache{};
+    wifi_ssid_dirty = true;
+    wifi_ssid_page = 0;
+    wifi_ssid_line_count = 0;
+
     if (xTaskCreate(AppsTask,
                     "hajimi_apps",
                     10240,
@@ -4030,7 +5198,9 @@ void AppsInit() {
                     nullptr) != pdPASS) {
 
         started.store(false);
-        ESP_LOGE("hajimi_apps", "Unable to create application task");
+
+        ESP_LOGE("hajimi_apps",
+                 "Unable to create application task");
     }
 }
 
