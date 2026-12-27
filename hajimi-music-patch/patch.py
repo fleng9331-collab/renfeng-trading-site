@@ -763,11 +763,13 @@ if lcd_path.exists():
         print("lcd_display.cc: v21 two-line chat layout + hint filter")
     if "HAJIMI v21 emotion scale" not in lcd:
         anchor = ("        lv_image_set_src(emoji_image_, image->image_dsc());\n"
+                  "        HajimiSplitSync(image->image_dsc());\n"
                   "        emotion_uses_image_ = true;")
         if anchor not in lcd:
             sys.exit("FATAL v21: SetEmotion image anchor not found; see DIAG above")
         lcd = lcd.replace(anchor,
             "        lv_image_set_src(emoji_image_, image->image_dsc());\n"
+            "        HajimiSplitSync(image->image_dsc());\n"
             "        { auto hajimi_dsc = image->image_dsc();  // HAJIMI v21 emotion scale\n"
             "          if (hajimi_dsc && hajimi_dsc->header.w > 0)\n"
             "              hajimi_emoji_img_w = hajimi_dsc->header.w; }\n"
