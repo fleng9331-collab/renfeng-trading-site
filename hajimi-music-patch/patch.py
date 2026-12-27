@@ -574,8 +574,15 @@ if lcd_path.exists():
             // x=2, y=136, 124x24, below the character, never
             // covering her. No border (seam line source).
             if (bottom_bar) {
-                lv_obj_set_size(bottom_bar, 124, 24);
-                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 136);
+                lv_obj_set_size(bottom_bar, 124, 22);
+                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 138);
+                // v26 speaking UI: no horizontal lines at all --
+                // no border, no outline, plain white strip fully
+                // inside the screen, below the character.
+                lv_obj_set_style_border_width(bottom_bar, 0, 0);
+                lv_obj_set_style_outline_width(bottom_bar, 0, 0);
+                lv_obj_set_style_shadow_width(bottom_bar, 0, 0);
+                lv_obj_set_style_radius(bottom_bar, 0, 0);
                 lv_obj_set_style_pad_all(bottom_bar, 1, 0);
                 lv_obj_set_style_pad_row(bottom_bar, 0, 0);
                 lv_obj_set_style_bg_color(
@@ -587,8 +594,14 @@ if lcd_path.exists():
             }
         
             if (label) {
-                lv_obj_set_width(label, 122);
-                lv_obj_set_height(label, 20);
+                lv_obj_set_width(label, 144);
+                lv_obj_set_height(label, 18);
+                // Smaller subtitle text (0.85x), anchored left so
+                // the single scrolling line stays inside the strip.
+                lv_obj_set_style_transform_pivot_x(label, 0, 0);
+                lv_obj_set_style_transform_pivot_y(label, 9, 0);
+                lv_obj_set_style_transform_scale_x(label, 218, 0);
+                lv_obj_set_style_transform_scale_y(label, 218, 0);
                 // Single line, scrolls left-to-right (circular) so
                 // the full text is always shown, nothing cut off.
                 lv_label_set_long_mode(
