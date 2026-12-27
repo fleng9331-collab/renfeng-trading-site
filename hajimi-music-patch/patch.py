@@ -598,29 +598,24 @@ if lcd_path.exists():
         static lv_obj_t* hajimi_original_image = nullptr;
         static int hajimi_head_angle = 0;
 
+        // HAJIMI v25: no split layers. The v24 head/body clip cut through
+        // the long hair (lower hair stuck to body) and left ghost residue.
+        // One full image, whole character incl. all hair moves together;
+        // invalidate the full character area on every frame change so no
+        // old-frame pixels survive.
         static void HajimiSplitSync(const lv_image_dsc_t* src) {
-            if (!src || !hajimi_head_image || !hajimi_body_image) return;
-
-            lv_image_set_src(hajimi_head_image, src);
-            lv_image_set_src(hajimi_body_image, src);
-
-            constexpr int SCALE = 231;  // 112 / 124 * 256
-            lv_image_set_scale(hajimi_head_image, SCALE);
-            lv_image_set_scale(hajimi_body_image, SCALE);
-
-            lv_obj_set_pos(hajimi_head_image, 0, 0);
-            lv_obj_set_pos(hajimi_body_image, 0, -74);
-
-            lv_image_set_pivot(hajimi_head_image, 56, 79);
-            lv_img_set_angle(hajimi_head_image, hajimi_head_angle);
-
-            lv_img_set_angle(hajimi_body_image, 0);
-
-            lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
-
-            if (hajimi_original_image)
-                lv_obj_add_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+            (void)src;
+            if (hajimi_head_clip)
+                lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_body_clip)
+                lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_original_image) {
+                lv_obj_clear_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+                lv_img_set_angle(hajimi_original_image, 0);
+                lv_obj_t* parent = lv_obj_get_parent(hajimi_original_image);
+                if (parent) lv_obj_invalidate(parent);
+                lv_obj_invalidate(hajimi_original_image);
+            }
         }
 
         // Called by the single music AnimatorTask. Angle unit: 0.1 degree.
@@ -629,14 +624,7 @@ if lcd_path.exists():
             angle_tenths = angle_tenths < -25 ? -25 :
                            angle_tenths > 25 ? 25 : angle_tenths;
 
-            if (!lvgl_port_lock(20)) return;
-
-            hajimi_head_angle = angle_tenths;
-
-            if (hajimi_head_image)
-                lv_img_set_angle(hajimi_head_image, angle_tenths);
-
-            lvgl_port_unlock();
+            (void)angle_tenths;  // v25: full-frame poses, no layer rotation
         }
         }  // namespace hajimi
         """
@@ -658,8 +646,7 @@ if lcd_path.exists():
 
             setup_insert = r"""
             // HAJIMI v24 split renderer: 112x112 fixed portrait character.
-            hajimi_original_image = emoji_image_;
-            lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+            hajimi_original_image = emoji_image_;  // v25: original stays visible
 
             hajimi_head_clip = lv_obj_create(screen);
             lv_obj_remove_style_all(hajimi_head_clip);
@@ -696,14 +683,15 @@ if lcd_path.exists():
                 sys.exit("FATAL v24: ShowEmotion anchor mismatch")
 
             show_insert = r"""
-            if (hajimi_original_image) lv_obj_add_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
-            if (hajimi_head_clip && hajimi_body_clip) {
+            if (hajimi_head_clip) lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_body_clip) lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_original_image) {
                 if (emotion_uses_image_) {
-                    lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_clear_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_t* parent = lv_obj_get_parent(hajimi_original_image);
+                    if (parent) lv_obj_invalidate(parent);
                 } else {
-                    lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
                 }
             }
         """

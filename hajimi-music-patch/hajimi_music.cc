@@ -167,15 +167,15 @@ struct FrameSet { const char* base; const char* frames[16]; int count; int perio
 const FrameSet kFrameSets[] = {
     // Speaking neutral keeps the gentle head tilt (user-confirmed),
     // slowed to 900ms/step so it reads as a soft sway, not flicker.
-    {"neutral", {"neutral_2", "neutral_tilt", "neutral_3", "neutral_tilt", "neutral_2", "neutral_tilt2", "neutral_4", "neutral_tilt2", "neutral_2", "neutral_5"}, 10, 900},
+    {"neutral", {"neutral_2", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_2", "neutral_blink"}, 8, 900},
     {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
     {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
-    {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_3", "greeting"}, 8, 900},
+    {"greeting", {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_wave"}, 6, 900},
     {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "loving", "loving_2"}, 8, 1000},
     {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2"}, 8, 1100},
     {"crying", {"crying", "crying_2", "crying_3", "crying_2", "crying", "crying_2", "crying_3", "crying"}, 8, 1000},
     {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "melancholy"}, 8, 1100},
-    {"relaxed", {"relaxed", "relaxed_2", "relaxed_note1", "relaxed_note2", "relaxed_note1", "relaxed", "relaxed_note2", "relaxed_2"}, 8, 1000},
+    {"relaxed", {"neutral_2", "neutral", "neutral_blink", "neutral_2", "neutral", "neutral_2"}, 6, 1000},
     {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz"}, 8, 1100},
     {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "thinking", "thinking_2", "thinking"}, 8, 1000},
     {"surprised", {"surprised", "surprised_2", "surprised_3", "surprised_2", "surprised", "surprised_3"}, 6, 900},
@@ -192,52 +192,33 @@ const FrameSet kFrameSets[] = {
     {"winking", {"winking", "winking_2", "winking_3", "winking_2", "winking", "winking_3"}, 6, 900},
 };
 
-// v21 single animator (apps animator is OFF). One waiting animation
-// for idle AND listening; rest animation after 5 min idle; speaking
-// keeps the server emotion, slowed, same-family frames only.
-// Waiting pose: chin-on-hands, wide eyes looking at the user, with a
-// gentle slow head tilt -- the user confirmed the soft sway stays
-// (only the metronome must not swing). Multi-frame tilt steps make
-// the motion smooth instead of jumping between two poses:
-//   neutral_2 = 0deg, waiting_1 = -0.6deg, neutral_tilt = -1.25deg,
-//   neutral_3 = -2.5deg, waiting_2 = +0.6deg, neutral_tilt2 = +1.25deg,
-//   neutral_4 = +2.5deg, neutral_blink = half blink,
-//   neutral_5 = eyes closed, neutral = 1px down, waiting_3 = 1px up.
-// SetEmotion(name) looks the frame up by name in the assets index.
-struct TimedFrame { const char* frame; int ms; };
-// 21-step slow loop, ~13.6s total: tilt left, blink, tilt right,
-// then a gentle 1px bob, back to centre.
-const TimedFrame kWaitCycle[] = {
-    {"neutral_2", 1400},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 900},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 800},
-
-    {"neutral_blink", 180},
-    {"neutral_5", 280},
-    {"neutral_blink", 180},
-
-    {"neutral_2", 800},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 900},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 1000},
-
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
-    {"neutral_2", 600},
+// v25 state-separated animator (single animator; apps animator OFF).
+// Frame slots repurposed in assets-v25 (same 90 names, new poses):
+//   waiting_1 = hands crossed, waiting_2 = left hand on head,
+//   waiting_3 = right hand on head, neutral_tilt = hand to ear
+//   (listening), neutral_tilt2/neutral_3/neutral_4 = blink of
+//   crossed/left/right, neutral_5 = ear-pose blink,
+//   greeting_2 = greeting blink, greeting_3 = nod (ear blink, bowed),
+//   relaxed_2/relaxed_note2 = guitar + headphones (music only).
+// Waiting: 5 poses facing the user, ~30s each, blink every ~4.6s.
+// Listening: hand-to-ear held, blink only; on listening->speaking a
+// nod+blink plays first. Speaking: server emotion same-family set.
+// Music: guitar+headphones frames only. Rest after 5 min idle.
+struct PoseStep { const char* pose; const char* blink; };
+const PoseStep kWaitPoses[] = {
+    {"waiting_1", "neutral_tilt2"},     // hands crossed
+    {"greeting_wave", "greeting_2"},    // greeting
+    {"waiting_2", "neutral_3"},         // left hand on head
+    {"waiting_3", "neutral_4"},         // right hand on head
+    {"neutral_2", "neutral_blink"},     // both hands on cheeks
 };
+constexpr int kWaitPoseCount =
+    static_cast<int>(sizeof(kWaitPoses) / sizeof(kWaitPoses[0]));
+constexpr int64_t kWaitPoseMs = 30000;
+constexpr int64_t kBlinkEveryMs = 4600;
+constexpr int64_t kBlinkMs = 220;
 
-constexpr int kWaitCycleCount =
-    static_cast<int>(sizeof(kWaitCycle) / sizeof(kWaitCycle[0]));
-// Rest/bored after 5 minutes idle: slow sleepy loop with in-between
-// frames, 2.5-3.5s per frame.
+struct TimedFrame { const char* frame; int ms; };
 const TimedFrame kRestCycle[] = {
     {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
     {"sleepy_2", 2600}, {"melancholy_3", 3000},
@@ -245,7 +226,7 @@ const TimedFrame kRestCycle[] = {
 };
 constexpr int kRestCycleCount =
     static_cast<int>(sizeof(kRestCycle) / sizeof(kRestCycle[0]));
-constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes, delivery value
+constexpr int64_t kRestAfterIdleMs = 300000;  // 5 minutes
 
 const char* FrameAt(const TimedFrame* cycle, int count, int64_t elapsed_ms) {
     int64_t total = 0;
@@ -266,149 +247,130 @@ void AnimatorTask(void*) {
     int64_t idle_since = esp_timer_get_time() / 1000;
     int64_t wait_since = idle_since;
     int64_t speak_next = 0;
+    int64_t nod_until = 0;   // nod+blink after listening ends
+    bool was_listening = false;
 
+    // 0 waiting, 1 rest, 2 speaking, 3 apps/game, 4 listening, 5 music
     int prev_mode = -1;
 
     auto apply = [&](const char* frame) {
         if (strcmp(frame, last_applied) == 0) return;
-
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
-
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
-
         g_applying_frame = true;
         display->SetEmotion(frame);
         g_applying_frame = false;
     };
 
+    auto blink_frame = [&](const char* pose, const char* blink,
+                           int64_t since) {
+        const int64_t t = (esp_timer_get_time() / 1000 - since) %
+                          kBlinkEveryMs;
+        return t >= kBlinkEveryMs - kBlinkMs ? blink : pose;
+    };
+
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(100));
-
         const int64_t now = esp_timer_get_time() / 1000;
 
         char base[24];
         strncpy(base, g_base_emotion, sizeof(base) - 1);
         base[sizeof(base) - 1] = '\0';
-
         if (g_base_changed || strcmp(base, current) != 0) {
             strncpy(current, base, sizeof(current) - 1);
             current[sizeof(current) - 1] = '\0';
-
             g_base_changed = false;
             idx = 0;
             speak_next = 0;
         }
 
         if (IsGameActive() || IsAppsActive()) {
-            SetWaitingHeadAngle(0);
-
             idle_since = now;
             wait_since = now;
             prev_mode = 3;
+            was_listening = false;
             continue;
         }
 
-        const auto state =
-            Application::GetInstance().GetDeviceState();
-
-        const bool idle =
-            state == kDeviceStateIdle ||
-            state == kDeviceStateStarting;
-
-        const bool listening =
-            state == kDeviceStateListening;
-
-        const bool speaking =
-            state == kDeviceStateSpeaking ||
-            state == kDeviceStateNotifying;
-
+        const auto state = Application::GetInstance().GetDeviceState();
+        const bool idle = state == kDeviceStateIdle ||
+                          state == kDeviceStateStarting;
+        const bool listening = state == kDeviceStateListening;
+        const bool speaking = state == kDeviceStateSpeaking ||
+                              state == kDeviceStateNotifying;
         const bool music = g_playing.load();
 
-        if (!idle || music)
-            idle_since = now;
+        if (!idle || music) idle_since = now;
 
-        // Speaking/music: retain the existing same-family animation.
-        if (speaking || music) {
-            SetWaitingHeadAngle(0);
+        // He finished talking: nod + blink before she speaks.
+        if (was_listening && !listening && speaking)
+            nod_until = now + 650;
+        was_listening = listening;
 
-            if (prev_mode != 2) {
-                idx = 0;
-                speak_next = 0;
-            }
-
+        if (now < nod_until && speaking) {
+            // bowed blink, then eyes-open ear pose, then speaking set
+            apply(now < nod_until - 300 ? "greeting_3" : "neutral_tilt");
             prev_mode = 2;
+            continue;
+        }
 
-            const char* want =
-                music && !speaking ? "relaxed" : current;
-
-            const FrameSet* set = nullptr;
-
-            for (const auto& fs : kFrameSets) {
-                if (strcmp(fs.base, want) == 0) {
-                    set = &fs;
-                    break;
-                }
-            }
-
-            if (!set) continue;
+        // Music: guitar + headphones frames only, slow sway.
+        if (music && !speaking) {
+            if (prev_mode != 5) { idx = 0; speak_next = 0; }
+            prev_mode = 5;
             if (now < speak_next) continue;
+            static const char* const kMusic[] = {
+                "relaxed_2", "relaxed_note2", "relaxed_2", "relaxed_note2"};
+            apply(kMusic[idx % 4]);
+            idx = (idx + 1) % 4;
+            speak_next = now + 1400;
+            continue;
+        }
 
+        // Speaking: animation follows the server emotion family.
+        if (speaking) {
+            if (prev_mode != 2) { idx = 0; speak_next = 0; }
+            prev_mode = 2;
+            const FrameSet* set = nullptr;
+            for (const auto& fs : kFrameSets) {
+                if (strcmp(fs.base, current) == 0) { set = &fs; break; }
+            }
+            if (!set) {  // unknown emotion: calm neutral, no guitar/phones
+                apply(blink_frame("neutral_2", "neutral_blink", wait_since));
+                continue;
+            }
+            if (now < speak_next) continue;
             apply(set->frames[idx % set->count]);
-
             idx = (idx + 1) % set->count;
             speak_next = now + set->period_ms;
-
             continue;
         }
 
-        // Rest after five minutes.
+        // Listening: hand to ear, held; blink only, no pose rotation.
+        if (listening) {
+            if (prev_mode != 4) wait_since = now;
+            prev_mode = 4;
+            apply(blink_frame("neutral_tilt", "neutral_5", wait_since));
+            continue;
+        }
+
+        // Rest after five minutes idle.
         if (idle && now - idle_since >= kRestAfterIdleMs) {
-            SetWaitingHeadAngle(0);
-
-            if (prev_mode != 1)
-                wait_since = now;
-
+            if (prev_mode != 1) wait_since = now;
             prev_mode = 1;
-
-            apply(FrameAt(
-                kRestCycle,
-                kRestCycleCount,
-                now - wait_since
-            ));
-
+            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
             continue;
         }
 
-        // Waiting/listening: body and hands remain stationary.
-        // Only the head angle changes. One complete left-right cycle
-        // takes 13.64 seconds.
-        if (prev_mode != 0) {
-            wait_since = now;
-            apply("neutral_2");
-        }
-
+        // Waiting: 5 poses facing the user, ~30s each, slow blink.
+        if (prev_mode != 0) wait_since = now;
         prev_mode = 0;
-
-        const float phase =
-            static_cast<float>((now - wait_since) % 13640) *
-            (6.28318530718f / 13640.0f);
-
-        const int angle_tenths =
-            static_cast<int>(
-                std::lround(std::sinf(phase) * 25.0f)
-            );
-
-        SetWaitingHeadAngle(angle_tenths);
-
-        const char* frame =
-            FrameAt(kWaitCycle, kWaitCycleCount,
-                    now - wait_since);
-
-        apply(frame);
-
-        (void)listening;
+        const int64_t elapsed = now - wait_since;
+        const PoseStep& step =
+            kWaitPoses[(elapsed / kWaitPoseMs) % kWaitPoseCount];
+        apply(blink_frame(step.pose, step.blink, wait_since));
     }
 }
 
@@ -441,7 +403,7 @@ void PlaybackTask(void* arg) {
     }
 
     {
-        SetDisplay("播放中", "relaxed", info->name.c_str());
+        SetDisplay("播放中", "relaxed_2", info->name.c_str());
         OnServerEmotion("relaxed");  // animator cycles relaxed frames (v13)
         auto& audio = Application::GetInstance().GetAudioService();
 

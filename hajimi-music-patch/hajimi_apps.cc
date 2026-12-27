@@ -495,15 +495,15 @@ static void UpdateWifi(int64_t now) {
 static void PlayBeatPcm(bool strong) {
     constexpr int kSampleRate = 24000;
     const int frequency = strong ? 740 : 620;
-    const int duration_ms = strong ? 22 : 18;
-    const float amplitude = strong ? 0.10f : 0.075f;
+    const int duration_ms = strong ? 34 : 28;
+    const float amplitude = strong ? 0.62f : 0.44f;  // v25: was 0.10/0.075, far too quiet
     const int samples = kSampleRate * duration_ms / 1000;
     const int attack = Larger(1, kSampleRate / 1000);
     std::vector<int16_t> pcm(samples);
     constexpr float kTwoPi = 6.28318530718f;
     for (int i = 0; i < samples; ++i) {
         const float t = static_cast<float>(i) / kSampleRate;
-        float envelope = expf(-7.0f * t / (duration_ms / 1000.0f));
+        float envelope = expf(-4.5f * t / (duration_ms / 1000.0f));
         if (i < attack) envelope *= static_cast<float>(i) / attack;
         const float wave = (sinf(kTwoPi * frequency * t) +
                             0.08f * sinf(kTwoPi * frequency * 2.4f * t)) / 1.08f;
@@ -6571,16 +6571,21 @@ static void HjRenderPose(int progress, int beatIndex, int pulse) {
                 headAngle
             );
 
-            // Smooth transition at the shoulder/neck connection.
+            // v25: whole head + ALL hair rotate together. Blend only
+            // below the hair tips (y 100..118, waist) so lower hair is
+            // never stuck to the body (v24 blended at 84..100, cutting
+            // through the long hair).
             const float headWeight =
-                1.0f - HjSmooth(84.0f, 100.0f, by);
+                1.0f - HjSmooth(100.0f, 118.0f, by);
 
             sx = bx + (hx - bx) * headWeight;
             sy = by + (hy - by) * headWeight;
-            // Hair tips lag the head turn a touch; clothes follow the
-            // delayed body angle above, so neither moves rigidly.
-            if (by < 48.0f) {
-                sx += cosf(phase) * 0.9f * (48.0f - by) / 48.0f;
+            // Hair tips swing with a lag: lower/side hair gets extra
+            // sideways lag opposite the turn, growing toward the tips.
+            if (by > 52.0f) {
+                const float tip = HjSmooth(52.0f, 98.0f, by);
+                const float side = (bx - 62.0f) / 62.0f;
+                sx += cosf(phase - 0.55f) * 1.6f * tip * side;
             }
 
             const int ix =
