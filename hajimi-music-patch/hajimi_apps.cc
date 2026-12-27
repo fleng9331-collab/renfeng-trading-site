@@ -490,64 +490,30 @@ static void UpdateWifi(int64_t now) {
 // 编译期展开音频数据，不在节拍循环中进行 Base64 解码。
 // -----------------------------------------------------------------------------
 
-struct Click {
-    char data[301]{};
-
-    constexpr explicit Click(const char (&src)[405]) {
-        unsigned n = 0;
-        unsigned bits = 0;
-        unsigned out = 0;
-
-        for (char c : src) {
-            if (c == '=' || !c) break;
-
-            unsigned v =
-                c >= 'A' && c <= 'Z' ? c - 'A' :
-                c >= 'a' && c <= 'z' ? c - 'a' + 26 :
-                c >= '0' && c <= '9' ? c - '0' + 52 :
-                c == '+' ? 62 : 63;
-
-            n = (n << 6) | v;
-            bits += 6;
-
-            if (bits >= 8) {
-                bits -= 8;
-
-                data[out++] =
-                    static_cast<char>((n >> bits) & 255u);
-            }
-        }
+// HAJIMI v24 metronome sound: soft wooden tick, beat 1 only slightly
+// brighter than beats 2-4. 24kHz mono PCM through the existing queue.
+static void PlayBeatPcm(bool strong) {
+    constexpr int kSampleRate = 24000;
+    const int frequency = strong ? 740 : 620;
+    const int duration_ms = strong ? 22 : 18;
+    const float amplitude = strong ? 0.10f : 0.075f;
+    const int samples = kSampleRate * duration_ms / 1000;
+    const int attack = Larger(1, kSampleRate / 1000);
+    std::vector<int16_t> pcm(samples);
+    constexpr float kTwoPi = 6.28318530718f;
+    for (int i = 0; i < samples; ++i) {
+        const float t = static_cast<float>(i) / kSampleRate;
+        float envelope = expf(-7.0f * t / (duration_ms / 1000.0f));
+        if (i < attack) envelope *= static_cast<float>(i) / attack;
+        const float wave = (sinf(kTwoPi * frequency * t) +
+                            0.08f * sinf(kTwoPi * frequency * 2.4f * t)) / 1.08f;
+        pcm[i] = static_cast<int16_t>(Clamp(
+            static_cast<int>(wave * envelope * amplitude * 32767.0f),
+            -32767, 32767));
     }
-};
-
-#define HJ_OGG_HEADER \
-    "T2dnUwAC" "AAAAAAAA" "AAAAAAAA" "AAAAAPeZ" "Q5oBE09w" "dXNIZWFk" "AQF4AIA+" "AAAAAABP" \
-    "Z2dTAAAA" "AAAAAAAA" "AAAAAAAB" "AAAASZW+" "VAEuT3B1" "c1RhZ3MG" "AAAAZmZt" "cGVnAQAA" \
-    "ABQAAABl" "bmNvZGVy" "PUxhdmMg" "bGlib3B1" "c09nZ1MA" "BOYKAAAA" "AAAAAAAA"
-
-static constexpr Click strongClick(
-    HJ_OGG_HEADER "AAIAAAAA"
-    "A76tAzIyMrif7Ih3MpE8SvHEW0kHAsLAjo6KLWWIfOFe/99N6pf0xUu8ov2H6Yqu"
-    "4EZExEpXCsuLuJ/PVanaJCH6IyITGtjVMoi87eNbXrjV3dbu/6tVy8xav9KHG+0d"
-    "TGCoHUzgxMYAk4u4n8A6bioSRBvJ9nr5HlyYmF3FRCWgnVvLWeiug3r0c0ML/MXf"
-    "EGUWqHNFZuZ+7QGCiw=="
-);
-
-static constexpr Click weakClick(
-    HJ_OGG_HEADER "AAIAAAA0"
-    "ivEsAzIyMrif7kGJGw2BfGuNm/VEAhX37AswjRzeHwjorITbvXZ3RQDaaon02mxR"
-    "Gr5h7kpsrb6duHvGKj70mozhREf7zbDTqEh8+J2B2U9VJlcdbbihPa50cbAcwjWN"
-    "z41R3s/z2Vh+4je4fQpAE7jHJIrMxoVXy9jS9cFSfl3rj32fFJkhMDvPKA1yajQ7"
-    "EuCPzaOevL13LGiSXg=="
-);
-
-#undef HJ_OGG_HEADER
-
-static_assert(sizeof(strongClick.data) == 301,
-              "Invalid strong click size");
-
-static_assert(sizeof(weakClick.data) == 301,
-              "Invalid weak click size");
+    Application::GetInstance().GetAudioService()
+        .PushPcmToPlaybackQueue(std::move(pcm), nullptr);
+}
 
 struct BeatClock {
     static constexpr int64_t unit = 60000000LL;
@@ -595,11 +561,7 @@ struct BeatClock {
         // 遇到系统阻塞时跳过已经错过的节拍，避免连续补播。
         last = index;
 
-        const Click& click =
-            index % 4 == 0 ? strongClick : weakClick;
-
-        Application::GetInstance().PlaySound(
-            {click.data, sizeof(click.data)});
+        PlayBeatPcm(index % 4 == 0);  // beat 1 slightly brighter
     }
 };
 
@@ -6536,57 +6498,103 @@ static inline float HjSmooth(float a, float b, float y) {
 
 static void HjRenderPose(int progress, int beatIndex, int pulse) {
     float cycle;
+
     if (beatIndex < 0) {
-        cycle = static_cast<float>(esp_timer_get_time() % 4000000LL)
-                / 4000000.f;
+        cycle =
+            static_cast<float>(esp_timer_get_time() % 4000000LL)
+            / 4000000.0f;
     } else {
-        cycle = (static_cast<float>(beatIndex & 3) +
-                 Clamp(progress, 0, 999) / 1000.f) * 0.25f;
+        cycle =
+            (static_cast<float>(beatIndex & 3) +
+             Clamp(progress, 0, 999) / 1000.0f) / 4.0f;
     }
 
-    const float sway = sinf(cycle * 6.28318530718f);
-    const float headAngle = sway * 7.0f;
-    const float bodyAngle = sway * 1.8f;
+    const float phase = cycle * 6.28318530718f;
+
+    // Head rotates around the neck, not the centre of the whole image.
+    const float headAngle = sinf(phase) * 5.0f;
+
+    // Body follows with a tiny delayed movement.
+    const float bodyAngle =
+        sinf(phase - 0.22f) * 0.45f;
 
     int lid = 0;
+
     if (beatIndex < 0) {
         const int64_t ms = esp_timer_get_time() / 1000;
         const int blink = static_cast<int>(ms % 5200);
-        if (blink >= 4720 && blink < 4810) lid = 1;
-        else if (blink >= 4810 && blink < 4890) lid = 2;
-        else if (blink >= 4890 && blink < 4980) lid = 1;
+
+        if (blink >= 4720 && blink < 4810)
+            lid = 1;
+        else if (blink >= 4810 && blink < 4890)
+            lid = 2;
+        else if (blink >= 4890 && blink < 4980)
+            lid = 1;
     } else if (beatIndex == 3) {
         const int p = Clamp(progress, 0, 999);
-        if (p >= 820 && p < 875) lid = 1;
-        else if (p >= 875 && p < 925) lid = 2;
-        else if (p >= 925 && p < 980) lid = 1;
+
+        if (p >= 820 && p < 875)
+            lid = 1;
+        else if (p >= 875 && p < 925)
+            lid = 2;
+        else if (p >= 925 && p < 980)
+            lid = 1;
     }
 
     const uint16_t* source =
-        lid == 2 ? kHjShut : (lid == 1 ? kHjHalf : kHjOpen);
+        lid == 2 ? kHjShut :
+        lid == 1 ? kHjHalf :
+                   kHjOpen;
 
     for (int y = 0; y < 96; ++y) {
         for (int x = 0; x < 96; ++x) {
-            float sx = (x + 0.5f) * (124.f / 96.f);
-            float sy = (y + 0.5f) * (124.f / 96.f);
+            float sx = (x + 0.5f) * (124.0f / 96.0f);
+            float sy = (y + 0.5f) * (124.0f / 96.0f);
 
-            float bx = sx, by = sy;
-            HjInverseRotate(bx, by, 62.f, 105.f, bodyAngle);
+            // Very small torso movement around the lower body.
+            float bx = sx;
+            float by = sy;
 
-            float hx = bx, hy = by;
-            HjInverseRotate(hx, hy, 62.f, 78.f, headAngle);
+            HjInverseRotate(
+                bx, by,
+                62.0f, 108.0f,
+                bodyAngle
+            );
 
-            const float headWeight = 1.f - HjSmooth(75.f, 94.f, by);
+            // Head movement pivots at the neck.
+            float hx = bx;
+            float hy = by;
+
+            HjInverseRotate(
+                hx, hy,
+                62.0f, 90.0f,
+                headAngle
+            );
+
+            // Smooth transition at the shoulder/neck connection.
+            const float headWeight =
+                1.0f - HjSmooth(84.0f, 100.0f, by);
+
             sx = bx + (hx - bx) * headWeight;
             sy = by + (hy - by) * headWeight;
+            // Hair tips lag the head turn a touch; clothes follow the
+            // delayed body angle above, so neither moves rigidly.
+            if (by < 48.0f) {
+                sx += cosf(phase) * 0.9f * (48.0f - by) / 48.0f;
+            }
 
-            const int ix = Clamp(static_cast<int>(sx), 0, 123);
-            const int iy = Clamp(static_cast<int>(sy), 0, 123);
+            const int ix =
+                Clamp(static_cast<int>(sx), 0, 123);
+
+            const int iy =
+                Clamp(static_cast<int>(sy), 0, 123);
+
             uint16_t color = source[iy * 124 + ix];
 
             const unsigned r = (color >> 11) & 31;
             const unsigned g = (color >> 5) & 63;
             const unsigned b = color & 31;
+
             if (r >= 30 && g >= 61 && b >= 30)
                 color = 0xFFBD;
 
@@ -6601,7 +6609,8 @@ static void HjRenderPose(int progress, int beatIndex, int pulse) {
         kHjImage.header.h = 96;
         kHjImage.header.stride = 96 * 2;
         kHjImage.data_size = sizeof(kHjCanvas);
-        kHjImage.data = reinterpret_cast<const uint8_t*>(kHjCanvas);
+        kHjImage.data =
+            reinterpret_cast<const uint8_t*>(kHjCanvas);
         kHjImageReady = true;
     }
 }
@@ -6612,31 +6621,33 @@ static void DrawBeatRings(const Pen& p,
                           int pulse) {
     HjRenderPose(progress_permille, beat_index, pulse);
 
+    // Fixed portrait character: 96x96, centred, never rotated/cropped.
     lv_area_t area{};
-    area.x1 = p.ox + 7;
+    area.x1 = p.ox + 16;
     area.y1 = p.oy + 2;
     area.x2 = area.x1 + 95;
     area.y2 = area.y1 + 95;
-
     lv_draw_image_dsc_t image;
     lv_draw_image_dsc_init(&image);
     image.src = &kHjImage;
     lv_draw_image(p.layer, &image, &area);
 
-    Pen dots{p.layer, p.ox, p.oy, 64};
+    // Four beat dots beside/below her: one centred, equidistant row.
+    // Centres 34/54/74/94 are symmetric around x=64, all inside screen.
     const bool playing = beat_index >= 0;
-    const uint32_t accent =
-        !playing ? MET_MUTED :
-        (beat_index == 0 ? MET_STRONG : MET_WEAK);
-
+    Pen dots{p.layer, p.ox, p.oy, 64};
     for (int i = 0; i < 4; ++i) {
-        const int x = 22 + i * 7;
-        if (playing && i == beat_index) {
-            dots.Circle(x, 62, 4 + pulse / 170, accent);
-            dots.Circle(x - 1, 61, 1, WHITE);
-        } else {
-            dots.Circle(x, 62, i == 0 ? 2 : 1,
-                        i == 0 ? 0xE4AC8C : 0xDDB49A);
+        const int cx = 34 + i * 20;
+        const int cy = 106;
+        const bool active = playing && i == beat_index;
+        const int radius = active ? 4 : (i == 0 ? 3 : 2);
+        const uint32_t color = active
+            ? (i == 0 ? MET_STRONG : MET_WEAK)
+            : (i == 0 ? 0xE4AC8C : 0xDDB49A);
+        dots.RawRect(p.ox + cx - radius, p.oy + cy - radius,
+                     radius * 2 + 1, radius * 2 + 1, color, radius);
+        if (active) {
+            dots.RawRect(p.ox + cx - 1, p.oy + cy - 2, 2, 2, WHITE, 1);
         }
     }
 }
@@ -7726,9 +7737,11 @@ static void RenderWeather(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderMetronome() {
+    // Fixed 128x160 portrait canvas.
     ui.box[0].Put(0, 0, 128, 160, MET_BG);
 
     const int64_t us = esp_timer_get_time();
+
     int64_t phase = beat.Phase(us);
     if (phase < 0) phase = 0;
 
@@ -7737,40 +7750,72 @@ static void RenderMetronome() {
     int progress_permille = 0;
 
     if (beat.on) {
-        const int64_t whole = phase / BeatClock::unit;
-        const int64_t fraction = phase % BeatClock::unit;
+        const int64_t whole =
+            phase / BeatClock::unit;
 
-        beat_index = static_cast<int>(whole % 4);
-        progress_permille = static_cast<int>(
-            fraction * 1000 / BeatClock::unit);
+        const int64_t fraction =
+            phase % BeatClock::unit;
 
-        const int64_t elapsed_us = fraction / beat.bpm;
+        beat_index =
+            static_cast<int>(whole % 4);
+
+        progress_permille =
+            static_cast<int>(
+                fraction * 1000 / BeatClock::unit
+            );
+
+        const int64_t elapsed_us =
+            fraction / beat.bpm;
+
         const int pulse_length =
             beat_index == 0 ? 170000 : 120000;
 
         if (elapsed_us < pulse_length) {
             pulse = static_cast<int>(
-                (pulse_length - elapsed_us) * 255 / pulse_length);
+                (pulse_length - elapsed_us) *
+                255 / pulse_length
+            );
         }
     }
 
-    // 110x110 character canvas: face stays clear of BPM digits.
-    ui.art[1].Put(9, 0, 110, 110,
-                  GRAPH_BEAT_RINGS,
-                  progress_permille, beat_index, pulse);
+    // Character + centred beat-dot row: full-width 128x114 art area.
+    ui.art[1].Put(
+        0, 0, 128, 114,
+        GRAPH_BEAT_RINGS,
+        progress_permille,
+        beat_index,
+        pulse
+    );
 
     const uint32_t accent =
         !beat.on ? MET_MUTED :
-        (beat_index == 0 ? MET_STRONG : MET_WEAK);
+        beat_index == 0 ? MET_STRONG : MET_WEAK;
 
     char bpm_text[16];
-    snprintf(bpm_text, sizeof(bpm_text), "%d", beat.bpm);
 
-    Number(bpm_text, 115, 3,
-           beat.on ? MET_TEXT : MET_MUTED,
-           -1, 64);
+    snprintf(
+        bpm_text,
+        sizeof(bpm_text),
+        "%d",
+        beat.bpm
+    );
 
-    ui.text[1].Fit(0, 144, 128, 16, "BPM · 4/4", accent);
+    // BPM digits: horizontal, centred, below the character.
+    Number(
+        bpm_text,
+        118,
+        2,
+        beat.on ? MET_TEXT : MET_MUTED,
+        -1,
+        64
+    );
+
+    // Meter label occupies the final 15 pixels.
+    ui.text[1].Fit(
+        0, 140, 128, 16,
+        "BPM · 4/4",
+        accent
+    );
 }
 
 // -----------------------------------------------------------------------------

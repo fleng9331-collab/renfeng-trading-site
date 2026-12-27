@@ -507,56 +507,225 @@ if lcd_path.exists():
     # keeps line 2 visible. Missing anchors are FATAL with DIAG.
     diag("lcd_display.cc chat layout anchors", lcd,
          r"(bottom_bar_|chat_message_label_|emoji_box_|SetChatMessage)")
-    if "HAJIMI v21 two-line" not in lcd:
+    if "HAJIMI v24 fixed character" not in lcd:
         tag_anchor = '#define TAG "LcdDisplay"'
         if tag_anchor not in lcd:
             sys.exit("FATAL v21: TAG anchor not found in lcd_display.cc; see DIAG above")
         helper = r"""
-// HAJIMI v21 two-line chat layout + system-hint filter.
-static bool hajimi_has_chat_text = false;
-static int hajimi_emoji_img_w = 0;
-static bool HajimiIsHintText(const char* s) {
-    if (!s || !s[0]) return false;
-    std::string t(s);
-    auto has = [&t](const char* k) { return t.find(k) != std::string::npos; };
-    // Wake-hint template after wake-word substitution, start-chat and
-    // pause/start system prompts. Normal replies never match these.
-    if (has("就能唤醒我") || has("开始对话")) return true;
-    if ((has("请说") || has("说「") || has("说“")) && has("哈基米")) return true;
-    if (has("暂停") && has("开始") && t.size() < 48) return true;
-    if (t == "暂停" || t == "开始" || t == "聆听中..." || t == "聆听中") return true;
-    return false;
-}
-static void HajimiLayoutChat(lv_obj_t* bottom_bar, lv_obj_t* label,
-                             lv_obj_t* emoji_box, lv_obj_t* emoji_image) {
-    if (emoji_image && hajimi_emoji_img_w > 0) {
-        lv_image_set_scale(emoji_image,
-                           (hajimi_has_chat_text ? 98 : 120) * 256 /
-                               hajimi_emoji_img_w);
-    }
-    if (emoji_box) {
-        if (hajimi_has_chat_text) {
-            lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 0);
-        } else {
-            lv_obj_align(emoji_box, LV_ALIGN_CENTER, 0, 0);
+        // HAJIMI v24: fixed character geometry and fixed foreground subtitle.
+        static bool hajimi_has_chat_text = false;
+        static int hajimi_emoji_img_w = 0;
+        
+        static bool HajimiIsHintText(const char* s) {
+            if (!s || !s[0]) return false;
+            std::string t(s);
+            auto has = [&t](const char* k) {
+                return t.find(k) != std::string::npos;
+            };
+            if (has("就能唤醒我") || has("开始对话")) return true;
+            if ((has("请说") || has("说「") || has("说“")) &&
+                has("哈基米")) return true;
+            if (has("暂停") && has("开始") && t.size() < 48) return true;
+            if (t == "暂停" || t == "开始" ||
+                t == "聆听中..." || t == "聆听中") return true;
+            return false;
         }
-    }
-    if (bottom_bar && label) {
-        lv_obj_set_size(bottom_bar, LV_HOR_RES, 42);  // two 14px lines + pad
-        lv_obj_set_style_bg_color(bottom_bar, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(bottom_bar, LV_OPA_COVER, 0);
-        lv_obj_set_style_pad_all(bottom_bar, 2, 0);
-        lv_obj_align(bottom_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
-        lv_obj_set_width(label, LV_HOR_RES - 8);
-        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(label, lv_color_hex(0x222222), 0);
-        lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
-        lv_obj_move_foreground(bottom_bar);
-    }
-}
-"""
+        
+        static void HajimiLayoutChat(lv_obj_t* bottom_bar,
+                                     lv_obj_t* label,
+                                     lv_obj_t* emoji_box,
+                                     lv_obj_t* emoji_image) {
+            // Character geometry never depends on whether a subtitle exists.
+            if (emoji_box) {
+                lv_obj_set_size(emoji_box, 112, 112);
+                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 0);
+                lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_HIDDEN);
+            }
+        
+            if (emoji_image && hajimi_emoji_img_w > 0) {
+                const int32_t scale =
+                    (112 * 256) / hajimi_emoji_img_w;
+                lv_image_set_scale(emoji_image, scale);
+                lv_obj_center(emoji_image);
+            }
+        
+            // Fixed foreground subtitle rectangle: x=2, y=118, 124x42.
+            if (bottom_bar) {
+                lv_obj_set_size(bottom_bar, 124, 42);
+                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 118);
+                lv_obj_set_style_pad_all(bottom_bar, 1, 0);
+                lv_obj_set_style_pad_row(bottom_bar, 0, 0);
+                lv_obj_set_style_bg_color(
+                    bottom_bar, lv_color_white(), 0);
+                lv_obj_set_style_bg_opa(
+                    bottom_bar, LV_OPA_COVER, 0);
+                lv_obj_set_style_border_width(bottom_bar, 0, 0);
+                lv_obj_clear_flag(bottom_bar, LV_OBJ_FLAG_SCROLLABLE);
+            }
+        
+            if (label) {
+                lv_obj_set_width(label, 122);
+                lv_obj_set_height(label, 40);
+                lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+                lv_obj_set_style_text_align(
+                    label, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_set_style_text_letter_space(label, 0, 0);
+                lv_obj_set_style_text_line_space(label, 0, 0);
+                lv_obj_set_style_text_color(
+                    label, lv_color_hex(0x222222), 0);
+                lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+            }
+        
+            if (bottom_bar) {
+                if (hajimi_has_chat_text) {
+                    lv_obj_clear_flag(bottom_bar, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_move_foreground(bottom_bar);
+                } else {
+                    lv_obj_add_flag(bottom_bar, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+        }
+        """
         lcd = lcd.replace(tag_anchor, tag_anchor + "\n" + helper, 1)
+        # HAJIMI v24: split the waiting character into clipped head/body layers.
+        if "HAJIMI v24 split renderer" not in lcd:
+            split_cpp = r"""
+        // HAJIMI v24 split renderer: fixed hands/body, independently rotated head.
+        static lv_obj_t* hajimi_head_clip = nullptr;
+        static lv_obj_t* hajimi_body_clip = nullptr;
+        static lv_obj_t* hajimi_head_image = nullptr;
+        static lv_obj_t* hajimi_body_image = nullptr;
+        static lv_obj_t* hajimi_original_image = nullptr;
+        static int hajimi_head_angle = 0;
+
+        static void HajimiSplitSync(const lv_image_dsc_t* src) {
+            if (!src || !hajimi_head_image || !hajimi_body_image) return;
+
+            lv_image_set_src(hajimi_head_image, src);
+            lv_image_set_src(hajimi_body_image, src);
+
+            constexpr int SCALE = 231;  // 112 / 124 * 256
+            lv_image_set_scale(hajimi_head_image, SCALE);
+            lv_image_set_scale(hajimi_body_image, SCALE);
+
+            lv_obj_set_pos(hajimi_head_image, 0, 0);
+            lv_obj_set_pos(hajimi_body_image, 0, -74);
+
+            lv_image_set_pivot(hajimi_head_image, 56, 79);
+            lv_image_set_angle(hajimi_head_image, hajimi_head_angle);
+
+            lv_image_set_angle(hajimi_body_image, 0);
+
+            lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+
+            if (hajimi_original_image)
+                lv_obj_add_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // Called by the single music AnimatorTask. Angle unit: 0.1 degree.
+        namespace hajimi {
+        void SetWaitingHeadAngle(int angle_tenths) {
+            angle_tenths = angle_tenths < -25 ? -25 :
+                           angle_tenths > 25 ? 25 : angle_tenths;
+
+            if (!lvgl_port_lock(20)) return;
+
+            hajimi_head_angle = angle_tenths;
+
+            if (hajimi_head_image)
+                lv_image_set_angle(hajimi_head_image, angle_tenths);
+
+            lvgl_port_unlock();
+        }
+        }  // namespace hajimi
+        """
+
+            tag_anchor = '#define TAG "LcdDisplay"'
+            if lcd.count(tag_anchor) != 1:
+                sys.exit("FATAL v24: LcdDisplay TAG anchor missing or duplicated")
+
+            lcd = lcd.replace(
+                tag_anchor,
+                tag_anchor + "\n" + split_cpp,
+                1
+            )
+
+            # Create two clipping parents in the existing default SetupUI.
+            setup_anchor = "    lv_obj_center(emoji_image_);"
+            if lcd.count(setup_anchor) != 1:
+                sys.exit("FATAL v24: default emoji_image SetupUI anchor mismatch")
+
+            setup_insert = r"""
+            // HAJIMI v24 split renderer: 112x112 fixed portrait character.
+            hajimi_original_image = emoji_image_;
+            lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+
+            hajimi_head_clip = lv_obj_create(screen);
+            lv_obj_remove_style_all(hajimi_head_clip);
+            lv_obj_set_size(hajimi_head_clip, 112, 86);
+            lv_obj_align(hajimi_head_clip, LV_ALIGN_TOP_MID, 0, 0);
+            lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_clip_corner(hajimi_head_clip, false, 0);
+
+            hajimi_body_clip = lv_obj_create(screen);
+            lv_obj_remove_style_all(hajimi_body_clip);
+            lv_obj_set_size(hajimi_body_clip, 112, 38);
+            lv_obj_align(hajimi_body_clip, LV_ALIGN_TOP_MID, 0, 74);
+            lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_clip_corner(hajimi_body_clip, false, 0);
+
+            hajimi_head_image = lv_image_create(hajimi_head_clip);
+            hajimi_body_image = lv_image_create(hajimi_body_clip);
+
+            lv_obj_remove_style_all(hajimi_head_image);
+            lv_obj_remove_style_all(hajimi_body_image);
+
+            lv_obj_set_pos(hajimi_head_image, 0, 0);
+            lv_obj_set_pos(hajimi_body_image, 0, -74);
+        """
+            lcd = lcd.replace(
+                setup_anchor,
+                setup_anchor + "\n" + setup_insert,
+                1
+            )
+
+            # Keep the split renderer visible only for image emotions.
+            show_anchor = "void LcdDisplay::ShowEmotion() {"
+            if lcd.count(show_anchor) != 1:
+                sys.exit("FATAL v24: ShowEmotion anchor mismatch")
+
+            show_insert = r"""
+            if (hajimi_original_image) lv_obj_add_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
+            if (hajimi_head_clip && hajimi_body_clip) {
+                if (emotion_uses_image_) {
+                    lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+        """
+            lcd = lcd.replace(
+                show_anchor,
+                show_anchor + "\n" + show_insert,
+                1
+            )
+
+            # Every normal PNG emotion updates both clipped image layers.
+            src_anchor = "        lv_image_set_src(emoji_image_, image->image_dsc());"
+            if lcd.count(src_anchor) != 1:
+                sys.exit("FATAL v24: SetEmotion image source anchor mismatch")
+
+            lcd = lcd.replace(
+                src_anchor,
+                src_anchor + "\n"
+                "        HajimiSplitSync(image->image_dsc());",
+                1
+            )
+
+            print("lcd_display.cc: HAJIMI v24 split renderer injected")
         sig = "void LcdDisplay::SetChatMessage(const char* role, const char* content) {"
         n_sig = lcd.count(sig)
         if n_sig != 2:
@@ -605,7 +774,7 @@ static void HajimiLayoutChat(lv_obj_t* bottom_bar, lv_obj_t* label,
             "        HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
             "        emotion_uses_image_ = true;", 1)
         write(lcd_path, lcd)
-        print("lcd_display.cc: emotion 120px / 98px with chat text (v21)")
+        print("lcd_display.cc: fixed 112px character + foreground subtitle (v24)")
 
 # ------------------------------------------- standby no-text sweep (v18)
 # User request: standby home page shows ONLY the character animation --

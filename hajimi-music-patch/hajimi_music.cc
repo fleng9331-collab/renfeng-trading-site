@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -34,6 +35,9 @@ extern "C" {
 #define TAG "HajimiMusic"
 
 namespace hajimi {
+
+void SetWaitingHeadAngle(int angle_tenths);
+
 namespace {
 
 constexpr size_t kSongSlotOffset = 0x400000;      // inside assets partition
@@ -205,17 +209,31 @@ struct TimedFrame { const char* frame; int ms; };
 // then a gentle 1px bob, back to centre.
 const TimedFrame kWaitCycle[] = {
     {"neutral_2", 1400},
-    {"waiting_1", 600}, {"neutral_tilt", 600}, {"neutral_3", 900},
-    {"neutral_tilt", 600}, {"waiting_1", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 900},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
     {"neutral_2", 800},
-    {"neutral_blink", 180}, {"neutral_5", 280}, {"neutral_blink", 180},
+
+    {"neutral_blink", 180},
+    {"neutral_5", 280},
+    {"neutral_blink", 180},
+
     {"neutral_2", 800},
-    {"waiting_2", 600}, {"neutral_tilt2", 600}, {"neutral_4", 900},
-    {"neutral_tilt2", 600}, {"waiting_2", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 900},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
     {"neutral_2", 1000},
-    {"neutral", 600}, {"neutral_2", 600},
-    {"waiting_3", 600}, {"neutral_2", 600},
+
+    {"neutral_2", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
+    {"neutral_2", 600},
 };
+
 constexpr int kWaitCycleCount =
     static_cast<int>(sizeof(kWaitCycle) / sizeof(kWaitCycle[0]));
 // Rest/bored after 5 minutes idle: slow sleepy loop with in-between
@@ -244,80 +262,153 @@ void AnimatorTask(void*) {
     int idx = 0;
     char current[24] = "";
     char last_applied[24] = "";
+
     int64_t idle_since = esp_timer_get_time() / 1000;
     int64_t wait_since = idle_since;
     int64_t speak_next = 0;
-    int prev_mode = -1;  // 0 wait, 1 rest, 2 speak/music, 3 paused
+
+    int prev_mode = -1;
+
     auto apply = [&](const char* frame) {
         if (strcmp(frame, last_applied) == 0) return;
+
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
+
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
+
         g_applying_frame = true;
         display->SetEmotion(frame);
         g_applying_frame = false;
     };
+
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(100));
-        int64_t now = esp_timer_get_time() / 1000;
+
+        const int64_t now = esp_timer_get_time() / 1000;
+
         char base[24];
         strncpy(base, g_base_emotion, sizeof(base) - 1);
         base[sizeof(base) - 1] = '\0';
+
         if (g_base_changed || strcmp(base, current) != 0) {
             strncpy(current, base, sizeof(current) - 1);
             current[sizeof(current) - 1] = '\0';
+
             g_base_changed = false;
             idx = 0;
-            speak_next = 0;  // new server emotion shows promptly
+            speak_next = 0;
         }
+
         if (IsGameActive() || IsAppsActive()) {
-            // Menu/game key resets the 5-minute timer; on return the
-            // waiting set (not rest) plays first.
+            SetWaitingHeadAngle(0);
+
             idle_since = now;
             wait_since = now;
             prev_mode = 3;
             continue;
         }
-        auto state = Application::GetInstance().GetDeviceState();
-        bool idle = state == kDeviceStateIdle ||
-                    state == kDeviceStateStarting;
-        bool listening = state == kDeviceStateListening;
-        bool speaking = state == kDeviceStateSpeaking ||
-                        state == kDeviceStateNotifying;
-        bool music = g_playing.load();
 
-        if (!idle || music) idle_since = now;  // wake/talk/music resets rest timer
+        const auto state =
+            Application::GetInstance().GetDeviceState();
 
+        const bool idle =
+            state == kDeviceStateIdle ||
+            state == kDeviceStateStarting;
+
+        const bool listening =
+            state == kDeviceStateListening;
+
+        const bool speaking =
+            state == kDeviceStateSpeaking ||
+            state == kDeviceStateNotifying;
+
+        const bool music = g_playing.load();
+
+        if (!idle || music)
+            idle_since = now;
+
+        // Speaking/music: retain the existing same-family animation.
         if (speaking || music) {
-            if (prev_mode != 2) { idx = 0; speak_next = 0; }
-            prev_mode = 2;
-            const char* want = music && !speaking ? "relaxed" : current;
-            const FrameSet* set = nullptr;
-            for (const auto& fs : kFrameSets) {
-                if (strcmp(fs.base, want) == 0) { set = &fs; break; }
+            SetWaitingHeadAngle(0);
+
+            if (prev_mode != 2) {
+                idx = 0;
+                speak_next = 0;
             }
-            if (!set) continue;  // unknown emotion: leave server frame
+
+            prev_mode = 2;
+
+            const char* want =
+                music && !speaking ? "relaxed" : current;
+
+            const FrameSet* set = nullptr;
+
+            for (const auto& fs : kFrameSets) {
+                if (strcmp(fs.base, want) == 0) {
+                    set = &fs;
+                    break;
+                }
+            }
+
+            if (!set) continue;
             if (now < speak_next) continue;
+
             apply(set->frames[idx % set->count]);
+
             idx = (idx + 1) % set->count;
-            speak_next = now + set->period_ms;  // >=900ms per step
+            speak_next = now + set->period_ms;
+
             continue;
         }
 
+        // Rest after five minutes.
         if (idle && now - idle_since >= kRestAfterIdleMs) {
-            if (prev_mode != 1) wait_since = now;
+            SetWaitingHeadAngle(0);
+
+            if (prev_mode != 1)
+                wait_since = now;
+
             prev_mode = 1;
-            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
+
+            apply(FrameAt(
+                kRestCycle,
+                kRestCycleCount,
+                now - wait_since
+            ));
+
             continue;
         }
 
-        // Idle (under 5 min) or listening: the one waiting animation.
-        // Entering wait from speak/rest/menu restarts it at neutral_2.
-        if (prev_mode != 0) wait_since = now;
+        // Waiting/listening: body and hands remain stationary.
+        // Only the head angle changes. One complete left-right cycle
+        // takes 13.64 seconds.
+        if (prev_mode != 0) {
+            wait_since = now;
+            apply("neutral_2");
+        }
+
         prev_mode = 0;
+
+        const float phase =
+            static_cast<float>((now - wait_since) % 13640) *
+            (6.28318530718f / 13640.0f);
+
+        const int angle_tenths =
+            static_cast<int>(
+                std::lround(std::sinf(phase) * 25.0f)
+            );
+
+        SetWaitingHeadAngle(angle_tenths);
+
+        const char* frame =
+            FrameAt(kWaitCycle, kWaitCycleCount,
+                    now - wait_since);
+
+        apply(frame);
+
         (void)listening;
-        apply(FrameAt(kWaitCycle, kWaitCycleCount, now - wait_since));
     }
 }
 
