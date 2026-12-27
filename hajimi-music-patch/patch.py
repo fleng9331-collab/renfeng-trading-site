@@ -515,6 +515,12 @@ if lcd_path.exists():
         // HAJIMI v24: fixed character geometry and fixed foreground subtitle.
         static bool hajimi_has_chat_text = false;
         static int hajimi_emoji_img_w = 0;
+        // v26 continuous motion (15fps animator): breathing scale,
+        // gentle bob and head tilt, interpolated every ~66ms.
+        static int hajimi_motion_dy = 0;
+        static int hajimi_motion_scale = 1000;  // permille
+        static int hajimi_motion_angle = 0;     // 0.1 degree
+        static int hajimi_transition_ms = 1050;
         
         static bool HajimiIsHintText(const char* s) {
             if (!s || !s[0]) return false;
@@ -555,9 +561,13 @@ if lcd_path.exists():
         
             if (emoji_image && hajimi_emoji_img_w > 0) {
                 const int32_t scale =
-                    (112 * 256) / hajimi_emoji_img_w;
+                    ((112 * 256) / hajimi_emoji_img_w) *
+                    hajimi_motion_scale / 1000;
                 lv_image_set_scale(emoji_image, scale);
                 lv_obj_center(emoji_image);
+                lv_obj_set_style_transform_translate_y(
+                    emoji_image, hajimi_motion_dy, 0);
+                lv_img_set_angle(emoji_image, hajimi_motion_angle);
             }
         
             // v26: bottom single-line scrolling subtitle strip:
@@ -614,33 +624,90 @@ if lcd_path.exists():
         static lv_obj_t* hajimi_original_image = nullptr;
         static int hajimi_head_angle = 0;
 
-        // HAJIMI v25: no split layers. The v24 head/body clip cut through
-        // the long hair (lower hair stuck to body) and left ghost residue.
-        // One full image, whole character incl. all hair moves together;
-        // invalidate the full character area on every frame change so no
-        // old-frame pixels survive.
+        // HAJIMI v26: one full image + one fade layer on top.
+        // On every frame change the previous frame is copied to the
+        // fade layer and cross-faded out with ease-in-out, so pose /
+        // emotion / state changes are continuous animation, never a
+        // hard jump cut. Durations are set by the animator:
+        // blink ~0.2s, emotion/state 0.9-1.2s, waiting pose
+        // 1.5-2s, sleep ZZZ ~1.2s.
+        static lv_obj_t* hajimi_fade_image = nullptr;
+        static const lv_image_dsc_t* hajimi_prev_src = nullptr;
+
+        static void HajimiFadeExec(void* var, int32_t value) {
+            auto* obj = static_cast<lv_obj_t*>(var);
+            lv_obj_set_style_opa(obj, (lv_opa_t)value, 0);
+            if (value <= 0)
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+
         static void HajimiSplitSync(const lv_image_dsc_t* src) {
-            (void)src;
-            if (hajimi_head_clip)
-                lv_obj_add_flag(hajimi_head_clip, LV_OBJ_FLAG_HIDDEN);
-            if (hajimi_body_clip)
-                lv_obj_add_flag(hajimi_body_clip, LV_OBJ_FLAG_HIDDEN);
             if (hajimi_original_image) {
                 lv_obj_clear_flag(hajimi_original_image, LV_OBJ_FLAG_HIDDEN);
-                lv_img_set_angle(hajimi_original_image, 0);
                 lv_obj_t* parent = lv_obj_get_parent(hajimi_original_image);
                 if (parent) lv_obj_invalidate(parent);
                 lv_obj_invalidate(hajimi_original_image);
             }
+            if (hajimi_fade_image && hajimi_prev_src &&
+                src && src != hajimi_prev_src) {
+                lv_image_set_src(hajimi_fade_image, hajimi_prev_src);
+                if (hajimi_emoji_img_w > 0) {
+                    lv_image_set_scale(
+                        hajimi_fade_image,
+                        ((112 * 256) / hajimi_emoji_img_w) *
+                            hajimi_motion_scale / 1000);
+                }
+                lv_obj_center(hajimi_fade_image);
+                lv_obj_set_style_transform_translate_y(
+                    hajimi_fade_image, hajimi_motion_dy, 0);
+                lv_img_set_angle(hajimi_fade_image, hajimi_motion_angle);
+                lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(hajimi_fade_image);
+                lv_anim_delete(hajimi_fade_image, HajimiFadeExec);
+                lv_anim_t anim;
+                lv_anim_init(&anim);
+                lv_anim_set_var(&anim, hajimi_fade_image);
+                lv_anim_set_values(&anim, LV_OPA_COVER, LV_OPA_TRANSP);
+                lv_anim_set_duration(&anim, hajimi_transition_ms);
+                lv_anim_set_exec_cb(&anim, HajimiFadeExec);
+                lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+                lv_anim_start(&anim);
+            }
+            if (src) hajimi_prev_src = src;
         }
 
-        // Called by the single music AnimatorTask. Angle unit: 0.1 degree.
         namespace hajimi {
         void SetWaitingHeadAngle(int angle_tenths) {
-            angle_tenths = angle_tenths < -25 ? -25 :
-                           angle_tenths > 25 ? 25 : angle_tenths;
-
-            (void)angle_tenths;  // v25: full-frame poses, no layer rotation
+            hajimi_motion_angle = angle_tenths < -25 ? -25 :
+                                  angle_tenths > 25 ? 25 : angle_tenths;
+        }
+        void SetTransitionMs(int ms) {
+            hajimi_transition_ms = ms < 80 ? 80 : ms > 2500 ? 2500 : ms;
+        }
+        // Called every ~66ms (15fps) by the animator with
+        // interpolated breathing / bob / head-tilt values.
+        void SetCharacterMotion(int dy, int scale_permille,
+                                int angle_tenths) {
+            hajimi_motion_dy = dy;
+            hajimi_motion_scale = scale_permille;
+            SetWaitingHeadAngle(angle_tenths);
+            if (hajimi_original_image && hajimi_emoji_img_w > 0) {
+                lv_image_set_scale(
+                    hajimi_original_image,
+                    ((112 * 256) / hajimi_emoji_img_w) *
+                        scale_permille / 1000);
+                lv_obj_set_style_transform_translate_y(
+                    hajimi_original_image, dy, 0);
+                lv_img_set_angle(hajimi_original_image,
+                                 hajimi_motion_angle);
+                lv_obj_invalidate(hajimi_original_image);
+            }
+            if (hajimi_fade_image &&
+                !lv_obj_has_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_set_style_transform_translate_y(
+                    hajimi_fade_image, dy, 0);
+                lv_img_set_angle(hajimi_fade_image, hajimi_motion_angle);
+            }
         }
         }  // namespace hajimi
         """
@@ -664,8 +731,14 @@ if lcd_path.exists():
             // HAJIMI v24 split renderer: 112x112 fixed portrait character.
             hajimi_original_image = emoji_image_;  // v25: original stays visible
 
-            // v26: no split clip layers are created at all;
-            // their edges showed as seam lines. Original image only.
+            // v26: no split clip layers (their edges were seam
+            // lines). One fade layer for crossfade transitions.
+            hajimi_fade_image = lv_image_create(emoji_box_);
+            lv_obj_remove_style_all(hajimi_fade_image);
+            lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_clear_flag(hajimi_fade_image, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(hajimi_fade_image, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_center(hajimi_fade_image);
         """
             lcd = lcd.replace(
                 setup_anchor,

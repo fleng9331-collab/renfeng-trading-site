@@ -37,6 +37,8 @@ extern "C" {
 namespace hajimi {
 
 void SetWaitingHeadAngle(int angle_tenths);
+void SetTransitionMs(int ms);
+void SetCharacterMotion(int dy, int scale_permille, int angle_tenths);
 
 namespace {
 
@@ -217,7 +219,7 @@ constexpr int kWaitPoseCount =
     static_cast<int>(sizeof(kWaitPoses) / sizeof(kWaitPoses[0]));
 constexpr int64_t kWaitPoseMs = 30000;
 constexpr int64_t kBlinkEveryMs = 4600;
-constexpr int64_t kBlinkMs = 220;
+constexpr int64_t kBlinkMs = 400;  // v26: 0.35-0.45s blink
 
 struct TimedFrame { const char* frame; int ms; };
 // v26 sleep: ~6 min no interaction -> drowsy (yawn / rub eyes,
@@ -270,6 +272,27 @@ void AnimatorTask(void*) {
         if (strcmp(frame, last_applied) == 0) return;
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
+        // v26 slow soft transitions: blink fast, waiting poses
+        // slowest, emotion/state in between.
+        {
+            auto has = [&](const char* k) {
+                return strstr(frame, k) != nullptr;
+            };
+            int transition_ms = 1050;
+            if (has("blink") || strcmp(frame, "neutral_3") == 0 ||
+                strcmp(frame, "neutral_4") == 0 ||
+                strcmp(frame, "neutral_5") == 0 ||
+                strcmp(frame, "greeting_2") == 0 ||
+                strcmp(frame, "neutral_tilt2") == 0)
+                transition_ms = 200;
+            else if (has("waiting_") || has("sleepy_zzz"))
+                transition_ms = 1800;
+            else if (has("greeting_wave") ||
+                     strcmp(frame, "neutral_2") == 0 ||
+                     strcmp(frame, "neutral_tilt") == 0)
+                transition_ms = 1500;
+            SetTransitionMs(transition_ms);
+        }
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
         g_applying_frame = true;
@@ -285,7 +308,7 @@ void AnimatorTask(void*) {
     };
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(66));  // v26: 15fps animation
         const int64_t now = esp_timer_get_time() / 1000;
 
         char base[24];
@@ -316,6 +339,28 @@ void AnimatorTask(void*) {
         const bool music = g_playing.load();
 
         if (!idle || music) idle_since = now;
+
+        // v26 continuous motion at 15fps: slow small breathing,
+        // gentle head sway, speaking bob, sleep settle. Values are
+        // interpolated here every ~66ms, not stored bitmaps.
+        {
+            const double t = now / 1000.0;
+            const double breath = sin(t * 6.2831853 / 3.6);
+            int dy = (int)lround(breath * 1.0);
+            int scale = 1000 + (int)lround((breath * 0.5 + 0.5) * 10);
+            int angle = (int)lround(sin(t * 6.2831853 / 5.2) * 6);
+            if (speaking) {
+                dy += (int)lround(sin(t * 6.2831853 / 0.9) * 1.0);
+                angle = (int)lround(sin(t * 6.2831853 / 2.6) * 8);
+            } else if (idle && now - idle_since >= kSleepAfterIdleMs) {
+                dy = 2 + (int)lround(breath * 0.6);
+                angle = 10;
+            } else if (listening) {
+                angle = 6 + (int)lround(sin(t * 6.2831853 / 4.4) * 3);
+            }
+            if (!IsGameActive() && !IsAppsActive())
+                SetCharacterMotion(dy, scale, angle);
+        }
 
         // He finished talking: nod + blink before she speaks.
         if (was_listening && !listening && speaking)
