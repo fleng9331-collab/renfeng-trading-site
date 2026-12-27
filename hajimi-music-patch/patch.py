@@ -535,11 +535,22 @@ if lcd_path.exists():
                                      lv_obj_t* label,
                                      lv_obj_t* emoji_box,
                                      lv_obj_t* emoji_image) {
-            // Character geometry never depends on whether a subtitle exists.
+            // v26: character centred horizontally and vertically in
+            // the area above the subtitle strip; geometry never
+            // depends on whether a subtitle exists, so she never
+            // shifts up for text. No box border/background: the
+            // default box outline was the seam lines at left/right
+            // and across the lower middle.
             if (emoji_box) {
+                lv_obj_remove_style_all(emoji_box);
+                lv_obj_set_style_bg_opa(emoji_box, LV_OPA_TRANSP, 0);
+                lv_obj_set_style_border_width(emoji_box, 0, 0);
+                lv_obj_set_style_pad_all(emoji_box, 0, 0);
+                lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_SCROLLABLE);
                 lv_obj_set_size(emoji_box, 112, 112);
-                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 0);
+                lv_obj_align(emoji_box, LV_ALIGN_TOP_MID, 0, 16);
                 lv_obj_clear_flag(emoji_box, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(emoji_box);
             }
         
             if (emoji_image && hajimi_emoji_img_w > 0) {
@@ -549,10 +560,12 @@ if lcd_path.exists():
                 lv_obj_center(emoji_image);
             }
         
-            // Fixed foreground subtitle rectangle: x=2, y=118, 124x42.
+            // v26: bottom single-line scrolling subtitle strip:
+            // x=2, y=136, 124x24, below the character, never
+            // covering her. No border (seam line source).
             if (bottom_bar) {
-                lv_obj_set_size(bottom_bar, 124, 42);
-                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 118);
+                lv_obj_set_size(bottom_bar, 124, 24);
+                lv_obj_align(bottom_bar, LV_ALIGN_TOP_MID, 0, 136);
                 lv_obj_set_style_pad_all(bottom_bar, 1, 0);
                 lv_obj_set_style_pad_row(bottom_bar, 0, 0);
                 lv_obj_set_style_bg_color(
@@ -565,10 +578,13 @@ if lcd_path.exists():
         
             if (label) {
                 lv_obj_set_width(label, 122);
-                lv_obj_set_height(label, 40);
-                lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+                lv_obj_set_height(label, 20);
+                // Single line, scrolls left-to-right (circular) so
+                // the full text is always shown, nothing cut off.
+                lv_label_set_long_mode(
+                    label, LV_LABEL_LONG_SCROLL_CIRCULAR);
                 lv_obj_set_style_text_align(
-                    label, LV_TEXT_ALIGN_CENTER, 0);
+                    label, LV_TEXT_ALIGN_LEFT, 0);
                 lv_obj_set_style_text_letter_space(label, 0, 0);
                 lv_obj_set_style_text_line_space(label, 0, 0);
                 lv_obj_set_style_text_color(
@@ -648,28 +664,8 @@ if lcd_path.exists():
             // HAJIMI v24 split renderer: 112x112 fixed portrait character.
             hajimi_original_image = emoji_image_;  // v25: original stays visible
 
-            hajimi_head_clip = lv_obj_create(screen);
-            lv_obj_remove_style_all(hajimi_head_clip);
-            lv_obj_set_size(hajimi_head_clip, 112, 86);
-            lv_obj_align(hajimi_head_clip, LV_ALIGN_TOP_MID, 0, 0);
-            lv_obj_clear_flag(hajimi_head_clip, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_style_clip_corner(hajimi_head_clip, false, 0);
-
-            hajimi_body_clip = lv_obj_create(screen);
-            lv_obj_remove_style_all(hajimi_body_clip);
-            lv_obj_set_size(hajimi_body_clip, 112, 38);
-            lv_obj_align(hajimi_body_clip, LV_ALIGN_TOP_MID, 0, 74);
-            lv_obj_clear_flag(hajimi_body_clip, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_style_clip_corner(hajimi_body_clip, false, 0);
-
-            hajimi_head_image = lv_image_create(hajimi_head_clip);
-            hajimi_body_image = lv_image_create(hajimi_body_clip);
-
-            lv_obj_remove_style_all(hajimi_head_image);
-            lv_obj_remove_style_all(hajimi_body_image);
-
-            lv_obj_set_pos(hajimi_head_image, 0, 0);
-            lv_obj_set_pos(hajimi_body_image, 0, -74);
+            // v26: no split clip layers are created at all;
+            // their edges showed as seam lines. Original image only.
         """
             lcd = lcd.replace(
                 setup_anchor,
@@ -728,7 +724,13 @@ if lcd_path.exists():
             "    hajimi_has_chat_text = content != nullptr && content[0] != '\\0';"
             "  // HAJIMI v21 two-line\n"
             "    HajimiLayoutChat(bottom_bar_, chat_message_label_, emoji_box_, emoji_image_);\n"
-            + anchor, 1)
+            + anchor +
+            "\n    {  // HAJIMI v26 readable scroll speed by text length\n"
+            "        size_t hajimi_len = content ? strlen(content) : 0;\n"
+            "        uint32_t hajimi_dur = 5000 + (uint32_t)hajimi_len * 220;\n"
+            "        if (hajimi_dur > 30000) hajimi_dur = 30000;\n"
+            "        lv_obj_set_style_anim_duration(chat_message_label_, hajimi_dur, 0);\n"
+            "    }", 1)
         anchor = ("    lv_anim_delete(chat_message_label_, nullptr);\n"
                   '    lv_label_set_text(chat_message_label_, "");')
         if anchor not in lcd:
