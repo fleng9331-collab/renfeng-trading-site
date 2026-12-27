@@ -114,13 +114,15 @@ void SetDisplay(const char* status, const char* emotion, const char* chat) {
     if (chat) display->SetChatMessage("assistant", chat);
 }
 
-// ---- v13 multi-frame emotion animator (assets v5 frames) ------------------
+// ---- v18 high-frame emotion animator (87 frames, 23 states) -------------
 // Base emotion last set by server/stock (via OnServerEmotion) and the
-// extra Konan frames to cycle through. Frame names exist only in the
-// v5 assets (45 emotions: 21 standard + 24 animation frames); on older
-// assets SetEmotion falls back to neutral, so cycling is harmless there.
-// "greeting" and "melancholy" are bases in their own right (not frames),
-// so a server-set greeting/melancholy starts its own cycle below.
+// extra frames to cycle through. Frame list: hajimi-gpt-v18/frame-list.txt
+// (87 unique frames = 45 existing + 42 new <state>_2/_3...; melancholy_3
+// because melancholy1/melancholy2 already exist). EVERY name below must
+// exist in the assets index.json: SetEmotion falls back to neutral for a
+// missing frame, which would look like flicker to neutral mid-cycle.
+// Sequences are 8-16 steps (repeated entries = dwell / blink rhythm);
+// periods 240-500ms, neutral 300ms with one blink per 4.8s cycle.
 std::atomic<bool> g_animator_started{false};
 std::atomic<bool> g_applying_frame{false};  // suppress self-notification
 char g_base_emotion[24] = "neutral";
@@ -129,15 +131,22 @@ volatile bool g_base_changed = false;
 bool IsFrameName(const char* e) {
     if (!e) return false;
     static const char* const kFrames[] = {
-        "neutral_blink", "neutral_tilt", "neutral_tilt2",
-        "greeting_wave", "greeting_wave2",
-        "happy_wave", "happy_wave2", "happy_shake", "happy_shake2",
-        "sad_rain", "sad_rain1", "sad_rain2",
-        "melancholy1", "melancholy2",
-        "loving_heart", "loving_heart2",
-        "relaxed_note1", "relaxed_note2",
-        "sleepy_zzz", "sleepy_zzz2",
-        "laughing_shake", "thinking_tilt",
+        "neutral_blink", "neutral_tilt", "neutral_tilt2", "neutral_2",
+        "neutral_3", "neutral_4", "neutral_5", "happy_wave",
+        "happy_wave2", "happy_shake", "happy_shake2", "happy_2",
+        "laughing_shake", "laughing_2", "laughing_3", "greeting_wave",
+        "greeting_wave2", "greeting_2", "greeting_3", "loving_heart",
+        "loving_heart2", "loving_2", "sad_rain", "sad_rain1",
+        "sad_rain2", "sad_2", "crying_2", "crying_3",
+        "melancholy1", "melancholy2", "melancholy_3", "relaxed_note1",
+        "relaxed_note2", "relaxed_2", "sleepy_zzz", "sleepy_zzz2",
+        "sleepy_2", "thinking_tilt", "thinking_2", "thinking_3",
+        "surprised_2", "surprised_3", "shocked_2", "shocked_3",
+        "angry_2", "angry_3", "funny_2", "funny_3",
+        "silly_2", "silly_3", "cool_2", "cool_3",
+        "confident_2", "confident_3", "embarrassed_2", "embarrassed_3",
+        "kissy_2", "kissy_3", "delicious_2", "delicious_3",
+        "confused_2", "confused_3", "winking_2", "winking_3",
     };
     for (const char* f : kFrames) {
         if (strcmp(e, f) == 0) return true;
@@ -145,52 +154,37 @@ bool IsFrameName(const char* e) {
     return false;
 }
 
-struct FrameSet { const char* base; const char* frames[8]; int count; int period_ms; };
+struct FrameSet { const char* base; const char* frames[16]; int count; int period_ms; };
 const FrameSet kFrameSets[] = {
-    // Happy: wave twice, then shake side to side.
-    {"happy",      {"happy", "happy_wave", "happy_wave2", "happy_wave",
-                    "happy", "happy_shake", "happy_shake2", "happy_shake"}, 8, 380},
-    {"laughing",   {"laughing", "laughing_shake", "laughing", "laughing_shake",
-                    "funny", "laughing_shake"}, 6, 320},
-    // Greeting: raised-hand wave, alternating wave frames.
-    {"greeting",   {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave",
-                    "greeting", "greeting_wave", "greeting_wave2", "happy"}, 8, 400},
-    {"loving",     {"loving", "loving_heart", "loving_heart2", "loving_heart",
-                    "kissy", "loving_heart"}, 6, 500},
-    // Sad/crying: rain drops move (rain -> rain1 -> rain2), sad eases
-    // into melancholy at the end of the cycle.
-    {"sad",        {"sad", "sad_rain", "sad_rain1", "sad_rain2",
-                    "sad_rain1", "melancholy", "melancholy1", "melancholy2"}, 8, 550},
-    {"crying",     {"crying", "sad_rain", "sad_rain1", "sad_rain2",
-                    "sad_rain1", "sad"}, 6, 500},
-    {"melancholy", {"melancholy", "melancholy1", "melancholy2", "melancholy1"}, 4, 700},
-    // Relaxed (also the music-playing base): floating notes.
-    {"relaxed",    {"relaxed", "relaxed_note1", "relaxed_note2", "relaxed_note1",
-                    "delicious", "relaxed_note2"}, 6, 550},
-    {"sleepy",     {"sleepy", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz"}, 4, 750},
-    {"thinking",   {"thinking", "thinking_tilt", "thinking", "thinking_tilt",
-                    "confused", "thinking_tilt"}, 6, 650},
-    {"surprised",  {"surprised", "shocked", "surprised", "happy"}, 4, 450},
-    {"shocked",    {"shocked", "surprised", "shocked", "confused"}, 4, 450},
-    {"angry",      {"angry", "confused", "angry", "angry"}, 4, 600},
-    {"funny",      {"funny", "silly", "funny", "winking"}, 4, 500},
-    {"silly",      {"silly", "funny", "winking", "silly"}, 4, 500},
-    {"cool",       {"cool", "winking", "cool", "confident"}, 4, 650},
-    {"confident",  {"confident", "cool", "confident", "happy"}, 4, 650},
-    {"embarrassed",{"embarrassed", "kissy", "embarrassed", "winking"}, 4, 600},
-    {"kissy",      {"kissy", "loving", "kissy", "winking"}, 4, 550},
-    {"delicious",  {"delicious", "relaxed", "delicious", "happy"}, 4, 550},
-    {"confused",   {"confused", "thinking", "confused", "surprised"}, 4, 650},
-    {"winking",    {"winking", "happy", "winking", "neutral"}, 4, 550},
-    // Idle: mostly neutral, one blink, then a slow head tilt and back
-    // (8 x 500ms = 4s cycle; repeated neutral entries are the dwell).
-    {"neutral",    {"neutral", "neutral", "neutral", "neutral_blink",
-                    "neutral", "neutral", "neutral_tilt", "neutral_tilt2"}, 8, 500},
+    {"neutral", {"neutral", "neutral_5", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_3", "neutral", "neutral_5", "neutral", "neutral_4", "neutral", "neutral_tilt", "neutral_tilt2", "neutral_tilt"}, 16, 300},
+    {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy", "happy_2", "happy_wave"}, 12, 260},
+    {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake", "funny", "laughing_3"}, 10, 240},
+    {"greeting", {"greeting", "greeting_2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting_2", "greeting", "greeting_3", "greeting", "happy"}, 12, 280},
+    {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "kissy", "loving_heart", "loving_2", "loving"}, 10, 320},
+    {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2", "melancholy", "melancholy1", "melancholy2", "melancholy1"}, 12, 380},
+    {"crying", {"crying", "crying_2", "sad_rain1", "sad_rain2", "crying_3", "crying_2", "sad_rain1", "crying", "crying_3", "sad"}, 10, 320},
+    {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "sad", "melancholy1", "melancholy2"}, 10, 450},
+    {"relaxed", {"relaxed", "relaxed_2", "relaxed_note1", "relaxed_note2", "relaxed_note1", "delicious", "relaxed_note2", "relaxed_2", "relaxed", "relaxed_note1"}, 10, 360},
+    {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "relaxed"}, 10, 500},
+    {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "confused", "thinking_2", "thinking", "thinking_3", "thinking_tilt"}, 10, 380},
+    {"surprised", {"surprised", "surprised_2", "shocked", "surprised_3", "surprised", "surprised_2", "happy", "surprised_3"}, 8, 280},
+    {"shocked", {"shocked", "shocked_2", "surprised", "shocked_3", "shocked", "shocked_2", "confused", "shocked_3"}, 8, 260},
+    {"angry", {"angry", "angry_2", "angry_3", "angry_2", "angry", "confused", "angry_3", "angry_2"}, 8, 300},
+    {"funny", {"funny", "funny_2", "silly", "funny_3", "funny", "winking", "funny_2", "funny_3"}, 8, 280},
+    {"silly", {"silly", "silly_2", "funny", "silly_3", "silly", "winking", "silly_2", "silly_3"}, 8, 280},
+    {"cool", {"cool", "cool_2", "winking", "cool_3", "cool", "confident", "cool_2", "cool_3"}, 8, 340},
+    {"confident", {"confident", "confident_2", "cool", "confident_3", "confident", "happy", "confident_2", "confident_3"}, 8, 340},
+    {"embarrassed", {"embarrassed", "embarrassed_2", "kissy", "embarrassed_3", "embarrassed", "winking", "embarrassed_2", "embarrassed_3"}, 8, 320},
+    {"kissy", {"kissy", "kissy_2", "loving", "kissy_3", "kissy", "winking", "kissy_2", "loving_heart"}, 8, 300},
+    {"delicious", {"delicious", "delicious_2", "relaxed", "delicious_3", "delicious", "happy", "delicious_2", "delicious_3"}, 8, 320},
+    {"confused", {"confused", "confused_2", "thinking", "confused_3", "confused", "surprised", "confused_2", "confused_3"}, 8, 360},
+    {"winking", {"winking", "winking_2", "happy", "winking_3", "winking", "neutral", "winking_2", "winking_3"}, 8, 300},
 };
 
 void AnimatorTask(void*) {
     int idx = 0;
     char current[24] = "";
+    char last_applied[24] = "";  // v18: skip duplicate-frame re-decode
     while (true) {
         // Copy base under no lock: short string, single writer in practice;
         // a torn read only costs one wrong frame.
@@ -202,6 +196,8 @@ void AnimatorTask(void*) {
             current[sizeof(current) - 1] = '\0';
             g_base_changed = false;
             idx = 0;  // server just applied the base frame itself
+            strncpy(last_applied, current, sizeof(last_applied) - 1);
+            last_applied[sizeof(last_applied) - 1] = '\0';
         }
         const FrameSet* set = nullptr;
         for (const auto& s : kFrameSets) {
@@ -212,8 +208,11 @@ void AnimatorTask(void*) {
         if (IsGameActive() || IsAppsActive()) continue;  // v14/v15: overlay owns screen
         if (g_base_changed) continue;  // new emotion wins immediately
         idx = (idx + 1) % set->count;
+        if (strcmp(set->frames[idx], last_applied) == 0) continue;
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) continue;
+        strncpy(last_applied, set->frames[idx], sizeof(last_applied) - 1);
+        last_applied[sizeof(last_applied) - 1] = '\0';
         g_applying_frame = true;
         display->SetEmotion(set->frames[idx]);
         g_applying_frame = false;
@@ -352,7 +351,7 @@ done:
     if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
         auto* display = Board::GetInstance().GetDisplay();
         if (display) {
-            display->SetStatus("待机");
+            display->SetStatus("");  // v18: standby shows no status text
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
         }

@@ -357,7 +357,7 @@ void ExitGame() {
             }
         }
         // Restore dialogue home: neutral cat, no residual text.
-        display->SetStatus("待机");
+        display->SetStatus("")  /* v18: standby shows no status text */;
         display->SetChatMessage("system", "");
         display->SetEmotion("neutral");
     }

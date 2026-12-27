@@ -339,18 +339,21 @@ if "HAJIMI v13" not in app:
     app = app.replace(anchor, stop_block, 1)
     # NOTE v13: stock EnableWakeWordDetection(IsAfeWakeWord()) and the
     # CONFIG_WAKE_WORD_DETECTION_IN_LISTENING block are left untouched.
-    # Home-page residual text (e.g. server-sent 下一首/暂停 sentences or
-    # our 播放中/歌名): clear chat text whenever status returns to
-    # standby, so idle home shows only status + emotion.
+    # v18 standby shows NO text (user request): home page is character
+    # animation only. Blank the standby status (was Lang::Strings::STANDBY
+    # = 待机) and clear chat text whenever status returns to standby, so
+    # residual sentences (server-sent 下一首/暂停, our 播放中/歌名, wake
+    # hint) never linger. Listening/speaking status is untouched.
     app, n_clear = re.subn(
         r"(\w+)->SetStatus\(Lang::Strings::STANDBY\);",
-        r"\1->SetStatus(Lang::Strings::STANDBY);"
-        r' \1->SetChatMessage("system", ""); /* HAJIMI v13 clear residual */',
+        r'\1->SetStatus("");'
+        r' \1->SetChatMessage("system", ""); /* HAJIMI v18 standby no-text */',
         app)
-    print(f"application.cc: standby chat-clear inserted x{n_clear}")
+    print(f"application.cc: standby no-text inserted x{n_clear}")
     if n_clear == 0:
-        print("WARNING: STANDBY status line not found; residual chat text "
-              "will only be cleared by music-end/# reset paths")
+        print("WARNING: STANDBY status line not found in application.cc; "
+              "v18 standby sweep below will try other files/language "
+              "sources, standby text may remain")
     # HajimiResetChat definition appended (member fn, private access OK).
     app += r'''
 
@@ -491,6 +494,116 @@ if lcd_path.exists():
 else:
     print("WARNING: main/display/lcd_display.cc not found; emotion animator "
           "will only follow music/neutral, not server emotions")
+
+# ------------------------------------------- standby no-text sweep (v18)
+# User request: standby home page shows ONLY the character animation --
+# no 待机 status, no 说你好哈基米开始对话 / 开始暂停 style hint text.
+# Layers (each independent; a missing anchor prints WARNING, never
+# crashes the build):
+#   1. application.cc SetStatus(Lang::Strings::STANDBY) -> SetStatus("")
+#      + chat clear (done in the v13 block above on a fresh tree; this
+#      sweep also fixes trees patched by older patch.py versions).
+#   2. Any other main/**/*.cc SetStatus(Lang::Strings::STANDBY) -> "".
+#   3. Language sources (locales/*/language.json, lang_config.h, ...):
+#      STANDBY value -> "", and any string containing 开始对话 -> ""
+#      (that hint may be keyed WAKE_*/HINT_*; keys are printed).
+#   4. application.cc SetChatMessage(..., Lang::Strings::*STANDBY/IDLE/
+#      HINT/WAKE*) -> empty chat.
+# Listening/speaking status strings are deliberately untouched.
+# Residual risk: if the hint text is sent by the server as a chat
+# message after entering idle, no local patch can blank it in advance;
+# the chat-clear on entering standby covers locally-set text. DIAG
+# lines below print every SetStatus/SetChatMessage/开始对话 site so the
+# workflow log shows exactly where any remaining text comes from.
+def apply_v18_standby_no_text(root):
+    try:
+        app_path = root / "main/application.cc"
+        if app_path.exists():
+            app = read(app_path)
+            diag("application.cc SetStatus/SetChatMessage (v18 standby)",
+                 app, r"(SetStatus|SetChatMessage)")
+            app, n = re.subn(
+                r"(\w+)->SetStatus\(Lang::Strings::STANDBY\);",
+                r'\1->SetStatus(""); \1->SetChatMessage("system", "");'
+                r" /* HAJIMI v18 standby no-text */", app)
+            app, n_chat = re.subn(
+                r'(\w+->SetChatMessage\("[^"]*",\s*)'
+                r"Lang::Strings::\w*(?:STANDBY|IDLE|HINT|WAKE)\w*(\s*\);)",
+                r'\1""\2 /* HAJIMI v18 standby no-text */', app)
+            if n or n_chat:
+                write(app_path, app)
+            print(f"v18 standby: application.cc status x{n}, "
+                  f"chat-hint x{n_chat}")
+            if not n and "HAJIMI v18 standby" not in app:
+                print("WARNING: v18 standby: no STANDBY status anchor in "
+                      "application.cc; standby text may remain (see DIAG)")
+        else:
+            print("WARNING: v18 standby: main/application.cc not found")
+
+        main_dir = root / "main"
+        if not main_dir.exists():
+            print("WARNING: v18 standby: main/ not found; sweep skipped")
+            return
+        # Layer 2: other .cc files (skip our own hajimi_* sources).
+        for f in sorted(main_dir.rglob("*.cc")):
+            if f.name.startswith("hajimi_") or f.name == "application.cc":
+                continue
+            text = read(f)
+            text, n = re.subn(r"(\w+)->SetStatus\(Lang::Strings::STANDBY\);",
+                              r'\1->SetStatus("");'
+                              r" /* HAJIMI v18 standby no-text */", text)
+            if n:
+                write(f, text)
+                print(f"v18 standby: {f.relative_to(root)} status x{n}")
+        # Layer 3: language sources.
+        lang_files = set()
+        for pat in ("**/language.json", "**/lang_config.h", "**/*lang*.h",
+                    "**/locales/**/*.json"):
+            lang_files.update(main_dir.rglob(pat))
+        blanked = 0
+        for f in sorted(lang_files):
+            text = read(f)
+            orig = text
+            text, n1 = re.subn(r'("STANDBY"\s*:\s*)"[^"]*"', r'\1""', text)
+            text, n2 = re.subn(r'(STANDBY\s*=\s*)"[^"]*"', r'\1""', text)
+            keys = []
+            text, n3 = re.subn(
+                r'(("([A-Za-z0-9_]+)"\s*:\s*))"[^"]*开始对话[^"]*"',
+                lambda m: (keys.append(m.group(3)), m.group(1) + '""')[1],
+                text)
+            text, n4 = re.subn(r'(\w+\s*=\s*)"[^"]*开始对话[^"]*"',
+                               r'\1""', text)
+            if text != orig:
+                write(f, text)
+                blanked += n1 + n2 + n3 + n4
+                print(f"v18 standby: {f.relative_to(root)} blanked "
+                      f"STANDBY x{n1 + n2}, 开始对话 hint x{n3 + n4} "
+                      f"keys={keys}")
+        if not lang_files:
+            print("WARNING: v18 standby: no language source files found "
+                  "(language.json/lang_config.h); STANDBY string itself "
+                  "not blanked, call sites above still apply")
+        elif not blanked:
+            print("v18 standby: language sources found but no STANDBY / "
+                  "开始对话 value to blank (already empty or keyed "
+                  "differently; call-site blanking still applies)")
+        # DIAG: any remaining 开始对话 text anywhere under main/.
+        hits = 0
+        for f in sorted(main_dir.rglob("*")):
+            if f.suffix not in (".cc", ".h", ".json") or not f.is_file():
+                continue
+            for i, line in enumerate(read(f).splitlines(), 1):
+                if "开始对话" in line and hits < 20:
+                    print(f"  DIAG 开始对话 {f.relative_to(root)}:{i}: "
+                          f"{line.strip()[:160]}")
+                    hits += 1
+        print(f"v18 standby: remaining 开始对话 sites shown x{hits}")
+    except Exception as e:  # never fail the build over standby text
+        print(f"WARNING: v18 standby sweep failed ({e!r}); "
+              "standby text may remain, build continues")
+
+
+apply_v18_standby_no_text(ROOT)
 
 # ------------------------------------------------------------- CMake check
 cmake_path = ROOT / "main/CMakeLists.txt"

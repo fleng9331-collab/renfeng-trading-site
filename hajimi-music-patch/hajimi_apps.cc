@@ -1,7 +1,12 @@
 // hajimi_apps.cc
+// ESP32-S3 / ST7735 128x160 / LVGL 9
+// 使用现有 hajimi_apps.h 接口。
+// 未取得完整工程、实际字体及资源清单，以下代码未经目标工程编译和实机验证。
+
 #include "hajimi_apps.h"
 #include "hajimi_game.h"
 #include "hajimi_music.h"
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -9,47 +14,78 @@
 #include <ctime>
 #include <string>
 #include <vector>
+
+#include <lvgl.h>
 #include <cJSON.h>
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_random.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+
 #include "application.h"
 #include "assets/lang_config.h"
 #include "board.h"
 #include "display.h"
 #include "settings.h"
 
+// 动画器只能保留一个。
+// 设为 1 时使用本文件的帧序表，需要停用 hajimi_music.cc 原动画任务。
+// 保留 hajimi_music.cc 原动画任务时，将此宏设为 0，避免两个任务争用表情。
+// 帧名需要与实际 assets 一致。本文件不包含图片资源。
+// 当前接口没有读取服务器表情名称的方法，服务器表情仍由原模块接收。
+#ifndef HAJIMI_APPS_ANIMATOR
+#define HAJIMI_APPS_ANIMATOR 0  // v18: hajimi_music.cc 87-frame animator is the only animator
+#endif
+
 namespace hajimi {
 namespace {
 
-constexpr int ITEM_COUNT = 13;
-constexpr int PAGE_SIZE = 4;
-constexpr int PAGE_COUNT = 4;
+constexpr int SW = 128;
+constexpr int SH = 160;
 constexpr int TICK_MS = 50;
-constexpr int HOLD_MS = 420;
-constexpr int REPEAT_MS = 150;
-constexpr int64_t WATER_MS = 45LL * 60000;
-constexpr int64_t SNOOZE_MS = 10LL * 60000;
+constexpr int HOLD_MS = 400;
+constexpr int REPEAT_MS = 145;
+constexpr int ITEM_COUNT = 18;
+constexpr int PAGE_SIZE = 4;
+constexpr int PAGE_COUNT = 5;
+constexpr int SETTING_COUNT = 8;
 
-constexpr uint32_t BG = 0xFFF8FB;
-constexpr uint32_t INK = 0x483747;
-constexpr uint32_t HEADER = 0x435A78;
-constexpr uint32_t MUTED = 0x526680;
-constexpr uint32_t PINK = 0xDF6594;
-constexpr uint32_t PINK_LIGHT = 0xFFE1EC;
-constexpr uint32_t BLUE = 0xACDDF8;
-constexpr uint32_t BLUE_LIGHT = 0xEAF3FA;
-constexpr uint32_t WHITE = 0xFFFFFF;
-constexpr uint32_t GREEN = 0x68BCA5;
+constexpr int64_t MINUTE = 60000LL;
+constexpr int64_t WATER_INTERVAL = 45LL * MINUTE;
+constexpr int64_t WATER_SNOOZE = 10LL * MINUTE;
+
+constexpr uint32_t BG       = 0xF6F8FC;
+constexpr uint32_t WHITE    = 0xFFFFFF;
+constexpr uint32_t INK      = 0x263D56;
+constexpr uint32_t MUTED    = 0x59708A;
+constexpr uint32_t LINE     = 0xDAE4EF;
+constexpr uint32_t BLUE     = 0x438BD5;
+constexpr uint32_t SKY      = 0x8CCDF6;
+constexpr uint32_t LIGHT    = 0xDCEEFF;
+constexpr uint32_t PINK     = 0xE86691;
+constexpr uint32_t ROSE     = 0xFFE0EA;
+constexpr uint32_t RED      = 0xE9565B;
+constexpr uint32_t ORANGE   = 0xEF9940;
+constexpr uint32_t GOLD     = 0xFFC64E;
+constexpr uint32_t GREEN    = 0x36A285;
+constexpr uint32_t MINT     = 0xBDEADB;
+constexpr uint32_t PURPLE   = 0x9679D5;
+constexpr uint32_t LAVENDER = 0xE8E0FA;
+constexpr uint32_t BROWN    = 0x865138;
+constexpr uint32_t WOOD     = 0xD99253;
+constexpr uint32_t DARK     = 0x26374C;
+
+constexpr double PI = 3.14159265358979323846;
 
 enum App {
-    MENU = 0,
+    HONEY = 0,
     TOMATO,
-    CLOCK,
+    CLOCK_PAGE,
+    WEATHER,
     METRONOME,
     DICE,
     MOLE,
@@ -59,784 +95,1139 @@ enum App {
     BREATH,
     MEMORY,
     SNAKE,
-    MOKUGYO
+    MOKUGYO,
+    ALARM,
+    CALENDAR,
+    COUNTER,
+    SETTINGS_PAGE,
+    MENU,
+    ABOUT_PAGE,
+    REBOOT_PAGE
+};
+
+enum Setting {
+    SET_VOLUME = 0,
+    SET_WATER,
+    SET_ALARM,
+    SET_MUSIC,
+    SET_WIFI,
+    SET_WAKE,
+    SET_ABOUT,
+    SET_REBOOT
+};
+
+enum Notice {
+    NOTICE_NONE = 0,
+    NOTICE_WATER,
+    NOTICE_ALARM,
+    NOTICE_TOMATO,
+    NOTICE_COUNTDOWN
 };
 
 static const char* const names[ITEM_COUNT] = {
-    "接蜂蜜", "番茄钟", "时钟天气", "节拍器",
-    "骰子抽签", "打地鼠", "喝水提醒", "秒表",
-    "倒计时", "呼吸放松", "记忆翻牌", "贪吃蛇",
-    "敲木鱼"
+    "接蜂蜜", "番茄钟", "时钟", "天气",
+    "节拍器", "骰子抽签", "打地鼠", "喝水提醒",
+    "秒表", "倒计时", "呼吸放松", "记忆翻牌",
+    "贪吃蛇", "敲木鱼", "闹钟", "日历",
+    "计数器", "设置"
 };
 
-std::atomic<bool> started{false};
-std::atomic<bool> active{false};
-std::atomic<bool> request_open{false};
-std::atomic<bool> key_primary{false};
-std::atomic<bool> key_star{false};
-std::atomic<bool> held[2]{};
-std::atomic<bool> pressed[2]{};
-std::atomic<bool> water_pending{false};
-std::atomic<int> water_ack{0};
-
-std::atomic<bool> weather_busy{false};
-std::atomic<int> weather_temp{-999};
-std::atomic<int> weather_code{-1};
-
-int64_t repeat_at[2]{};
-int64_t weather_next = 0;
-int64_t water_due = 0;
-int64_t last_blink = 0;
-int64_t blink_end = 0;
-int64_t next_beat = 0;
-int64_t breath_start = 0;
-int64_t memory_hide_at = 0;
-int64_t snake_next = 0;
-int64_t mole_next = 0;
-int64_t mole_end = 0;
-int64_t wood_flash_end = 0;
-
-bool water_enabled = false;  // v17 fix: default off like v15
-bool water_notified = false;
-bool save_water = false;
-bool want_sound = false;
-bool want_exit = false;
-bool want_game = false;
-bool blink_closed = false;
-
-Display* display = nullptr;
-lv_obj_t* root = nullptr;
-lv_obj_t* title_label = nullptr;
-lv_obj_t* footer_label = nullptr;
-lv_obj_t* body_label = nullptr;
-lv_obj_t* value_label = nullptr;
-lv_obj_t* info_label = nullptr;
-lv_obj_t* action_label = nullptr;
-lv_obj_t* avatar = nullptr;
-lv_obj_t* eyes[2]{};
-lv_obj_t* eye_lights[2]{};
-lv_obj_t* eye_shines[2]{};
-lv_obj_t* rows[4]{};
-lv_obj_t* row_labels[4]{};
-lv_obj_t* row_marks[4]{};
-lv_obj_t* dots[4]{};
-
-lv_obj_t* cards[8]{};
-lv_obj_t* card_labels[8]{};
-lv_obj_t* holes[9]{};
-lv_obj_t* hole_labels[9]{};
-lv_obj_t* breath_circle = nullptr;
-lv_obj_t* breath_inner = nullptr;
-lv_obj_t* wood_body = nullptr;
-lv_obj_t* wood_center = nullptr;
-lv_obj_t* wood_line = nullptr;
-lv_obj_t* wood_stick = nullptr;
-lv_obj_t* wood_tip = nullptr;
-
-constexpr int SNAKE_W = 10;
-constexpr int SNAKE_H = 9;
-constexpr int SNAKE_MAX = SNAKE_W * SNAKE_H;
-
-lv_obj_t* snake_board = nullptr;
-lv_obj_t* snake_cells[SNAKE_MAX]{};
-int snake_colors[SNAKE_MAX]{};
-
-std::string old_title;
-std::string old_footer;
-std::string old_body;
-std::string old_value;
-std::string old_info;
-std::string old_action;
-std::string old_rows[4];
-std::string old_cards[8];
-std::string old_holes[9];
-
-App current = MENU;
-int selected = 0;
-int drawn_selected = -1;
-int drawn_page = -1;
-int bpm = 100;
-int dice = 0;
-int dice_mode = 0;
-int wood_count = 0;
-int countdown_minutes = 5;
-int last_radius = -1;
-int memory_pos = 0;
-int memory_a = -1;
-int memory_b = -1;
-int memory_pairs = 0;
-int memory_cards[8]{};
-bool memory_matched[8]{};
-
-int mole_pos = 4;
-int mole_target = 0;
-int mole_score = 0;
-bool mole_finished = false;
-
-int snake_body[SNAKE_MAX]{};
-int snake_len = 3;
-int snake_dir = 1;
-int snake_turn = 0;
-int snake_food = 0;
-bool snake_over = false;
-bool snake_win = false;
-
-bool running = false;
-bool tomato_rest = false;
-bool timer_finished = false;
-bool wood_pressed = false;
-
-int64_t timer_start = 0;
-int64_t timer_remaining = 0;
-int64_t stopwatch_elapsed = 0;
-
-const lv_font_t* normal_font = nullptr;
-const lv_font_t* number_font = nullptr;
+static const char* const setting_names[SETTING_COUNT] = {
+    "音量", "喝水提醒", "闹钟", "本地歌",
+    "无线网络", "唤醒词", "关于", "重启设备"
+};
 
 static int64_t Now() {
     return esp_timer_get_time() / 1000;
 }
 
-static int Limit(int n, int lo, int hi) {
+static int Clamp(int n, int lo, int hi) {
     return n < lo ? lo : (n > hi ? hi : n);
 }
 
-static void Visible(lv_obj_t* o, bool show) {
-    if (!o) return;
-    bool hidden = lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
-    if (show && hidden)
-        lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
-    else if (!show && !hidden)
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+static int Wrap(int n, int count) {
+    n %= count;
+    return n < 0 ? n + count : n;
 }
 
-static void Color(lv_obj_t* o, uint32_t color) {
-    if (o)
-        lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+static int Smaller(int a, int b) {
+    return a < b ? a : b;
 }
 
-static void TextColor(lv_obj_t* o, uint32_t color) {
-    if (o)
-        lv_obj_set_style_text_color(o, lv_color_hex(color), 0);
+static int Larger(int a, int b) {
+    return a > b ? a : b;
 }
 
-static void SetText(lv_obj_t* o, std::string& cache, const char* text) {
-    if (!o || !text || cache == text) return;
-    cache = text;
-    lv_label_set_text(o, text);
+static int Random(int count) {
+    return count > 0
+        ? static_cast<int>(esp_random() % static_cast<uint32_t>(count))
+        : 0;
 }
 
-static lv_obj_t* Box(lv_obj_t* parent, int x, int y,
-                     int w, int h, uint32_t color, int radius = 0) {
-    lv_obj_t* o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(o, 0, 0);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_style_radius(o, radius, 0);
-    lv_obj_set_style_shadow_width(o, 0, 0);
-    return o;
+// -----------------------------------------------------------------------------
+// 按键及任务通信
+// -----------------------------------------------------------------------------
+
+std::atomic<bool> started{false};
+std::atomic<bool> active{false};
+std::atomic<bool> open_request{false};
+std::atomic<bool> primary_request{false};
+std::atomic<bool> star_request{false};
+std::atomic<bool> held[2]{};
+std::atomic<bool> pressed[2]{};
+std::atomic<bool> water_pending{false};
+std::atomic<bool> alarm_pending{false};
+std::atomic<int> water_ack{0};
+
+int64_t repeat_at[2]{};
+
+bool inside = false;
+bool leaving = false;
+bool launch_game = false;
+bool sound_request = false;
+bool restart_request = false;
+bool music_request = false;
+bool music_stop_request = false;
+bool local_song_started = false;
+bool local_song_playing = false;
+bool clear_home = true;
+
+Display* display = nullptr;
+
+App current = MENU;
+int selected = 0;
+int setting_selected = 0;
+bool setting_edit = false;
+int64_t selection_time = 0;
+int64_t music_message_until = 0;
+bool music_failed = false;
+
+Notice notice = NOTICE_NONE;
+int64_t notice_until = 0;
+int64_t notice_next_sound = 0;
+
+// -----------------------------------------------------------------------------
+// 持久化设置
+// -----------------------------------------------------------------------------
+
+struct Preferences {
+    int volume = 50;
+    bool water = false;
+    bool alarm = false;
+    int alarm_hour = 7;
+    int alarm_minute = 0;
+    bool wake = true;
+    int counter = 0;
+    int city = 0;
+};
+
+Preferences pref;
+
+enum DirtyFlags {
+    DIRTY_VOLUME  = 1 << 0,
+    DIRTY_WATER   = 1 << 1,
+    DIRTY_ALARM   = 1 << 2,
+    DIRTY_TIME    = 1 << 3,
+    DIRTY_WAKE    = 1 << 4,
+    DIRTY_COUNTER = 1 << 5,
+    DIRTY_CITY    = 1 << 6
+};
+
+unsigned dirty = 0;
+
+static void LoadSettings() {
+    Settings s("hajimi", false);
+
+    pref.volume = Clamp(s.GetInt("volume", 50), 0, 100);
+    pref.water = s.GetBool("water_on", false);
+    pref.alarm = s.GetBool("alarm_on", false);
+    pref.alarm_hour = Clamp(s.GetInt("alarm_hour", 7), 0, 23);
+    pref.alarm_minute = Clamp(s.GetInt("alarm_min", 0), 0, 59);
+    pref.wake = s.GetBool("wake_on", true);
+    pref.counter = Clamp(s.GetInt("counter", 0), 0, 999999);
+    pref.city = s.GetInt("weather_city", 0);
 }
 
-static void Border(lv_obj_t* o, uint32_t color, int width) {
-    lv_obj_set_style_border_color(o, lv_color_hex(color), 0);
-    lv_obj_set_style_border_width(o, width, 0);
-    lv_obj_set_style_border_opa(o, LV_OPA_COVER, 0);
-}
+static void SaveSettings() {
+    if (!dirty) return;
 
-static lv_obj_t* Label(lv_obj_t* parent, int x, int y,
-                       int w, int h, uint32_t color,
-                       const lv_font_t* font = nullptr) {
-    lv_obj_t* o = lv_label_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
-    lv_label_set_long_mode(o, LV_LABEL_LONG_CLIP);
-    lv_label_set_text(o, "");
-    lv_obj_set_style_text_font(o, font ? font : normal_font, 0);
-    lv_obj_set_style_text_color(o, lv_color_hex(color), 0);
-    lv_obj_set_style_text_align(o, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_letter_space(o, 0, 0);
-    lv_obj_set_style_text_line_space(o, 0, 0);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
-    return o;
-}
+    unsigned flags = dirty;
+    dirty = 0;
 
-static void PlaceLabel(lv_obj_t* o, int x, int y,
-                       int w, int h, const lv_font_t* font) {
-    int fh = lv_font_get_line_height(font);
-    int offset = h > fh ? (h - fh) / 2 : 0;
-    lv_obj_set_style_text_font(o, font, 0);
-    lv_obj_set_pos(o, x, y + offset);
-    lv_obj_set_size(o, w, h - offset);
-}
+    Settings s("hajimi", true);
 
-static void MakeAvatar() {
-    avatar = Box(root, 81, 33, 46, 72, BG, 0);
-    lv_obj_set_style_bg_opa(avatar, LV_OPA_TRANSP, 0);
+    // 音量和唤醒词仅保存本地偏好，没有硬件下发接口。
+    if (flags & DIRTY_VOLUME) s.SetInt("volume", pref.volume);
+    if (flags & DIRTY_WATER) s.SetBool("water_on", pref.water);
+    if (flags & DIRTY_ALARM) s.SetBool("alarm_on", pref.alarm);
 
-    constexpr uint32_t HAIR_EDGE = 0x974C70;
-    constexpr uint32_t HAIR = 0xF18CB2;
-    constexpr uint32_t HAIR_DARK = 0xD96998;
-    constexpr uint32_t HAIR_LIGHT = 0xFFB8D0;
-    constexpr uint32_t SKIN = 0xFFE5DD;
-    constexpr uint32_t EYE = 0x503344;
-
-    // 圆润长发轮廓
-    Box(avatar, 3, 1, 40, 49, HAIR_EDGE, 20);
-    Box(avatar, 1, 20, 14, 48, HAIR_EDGE, 7);
-    Box(avatar, 31, 20, 14, 48, HAIR_EDGE, 7);
-    Box(avatar, 5, 3, 36, 45, HAIR, 18);
-    Box(avatar, 3, 20, 11, 46, HAIR_DARK, 6);
-    Box(avatar, 32, 20, 11, 46, HAIR_DARK, 6);
-    Box(avatar, 4, 19, 7, 43, HAIR, 4);
-    Box(avatar, 35, 19, 7, 43, HAIR, 4);
-    Box(avatar, 5, 29, 2, 24, HAIR_LIGHT, 1);
-    Box(avatar, 39, 29, 2, 24, HAIR_LIGHT, 1);
-
-    // 颈部与浅蓝衣服
-    Box(avatar, 18, 40, 10, 12, 0xECAFAE, 4);
-    Box(avatar, 19, 41, 8, 10, SKIN, 4);
-    Box(avatar, 7, 48, 32, 23, 0x638DA9, 10);
-    Box(avatar, 8, 49, 30, 21, 0xA8DCF6, 9);
-    Box(avatar, 13, 49, 10, 9, WHITE, 4);
-    Box(avatar, 23, 49, 10, 9, WHITE, 4);
-    Box(avatar, 20, 54, 6, 5, 0xE97FA8, 2);
-    Box(avatar, 22, 59, 2, 9, 0xE4F5FF, 1);
-
-    // 耳朵与脸
-    Box(avatar, 6, 26, 7, 10, 0xEBA5A5, 4);
-    Box(avatar, 33, 26, 7, 10, 0xEBA5A5, 4);
-    Box(avatar, 8, 11, 30, 35, 0xAF6077, 15);
-    Box(avatar, 9, 12, 28, 33, SKIN, 14);
-
-    // 两侧垂发
-    Box(avatar, 6, 14, 5, 30, HAIR_DARK, 3);
-    Box(avatar, 35, 14, 5, 30, HAIR_DARK, 3);
-    Box(avatar, 7, 14, 3, 27, HAIR, 2);
-    Box(avatar, 36, 14, 3, 27, HAIR, 2);
-
-    // 圆弧刘海
-    Box(avatar, 7, 5, 32, 15, HAIR, 8);
-    Box(avatar, 9, 9, 10, 14, HAIR, 5);
-    Box(avatar, 16, 7, 9, 14, HAIR, 5);
-    Box(avatar, 23, 8, 9, 11, HAIR, 5);
-    Box(avatar, 30, 10, 7, 13, HAIR, 4);
-    Box(avatar, 12, 7, 10, 3, HAIR_LIGHT, 2);
-    Box(avatar, 23, 6, 8, 2, HAIR_LIGHT, 1);
-
-    // 蓝白发夹
-    Box(avatar, 33, 14, 8, 4, 0x638DA9, 2);
-    Box(avatar, 34, 15, 6, 2, 0xD7F2FF, 1);
-    Box(avatar, 35, 18, 5, 2, WHITE, 1);
-
-    // 眉毛
-    Box(avatar, 12, 23, 7, 1, 0xA56576, 1);
-    Box(avatar, 27, 23, 7, 1, 0xA56576, 1);
-
-    // 大眼睛与高光
-    for (int i = 0; i < 2; ++i) {
-        int x = i == 0 ? 13 : 27;
-        Box(avatar, x - 1, 26, 8, 2, EYE, 1);
-        eyes[i] = Box(avatar, x, 26, 6, 8, EYE, 3);
-        eye_lights[i] = Box(avatar, x + 1, 30, 4, 3, 0x99647E, 2);
-        eye_shines[i] = Box(avatar, x + 1, 27, 2, 2, WHITE, 1);
+    if (flags & DIRTY_TIME) {
+        s.SetInt("alarm_hour", pref.alarm_hour);
+        s.SetInt("alarm_min", pref.alarm_minute);
     }
 
-    // 腮红与微笑
-    Box(avatar, 10, 35, 7, 3, 0xF7A4B5, 2);
-    Box(avatar, 29, 35, 7, 3, 0xF7A4B5, 2);
-    Box(avatar, 20, 38, 6, 2, 0xA65368, 1);
-    Box(avatar, 21, 39, 4, 2, 0xD87B8A, 1);
-
-    last_blink = Now();
-    blink_closed = false;
+    if (flags & DIRTY_WAKE) s.SetBool("wake_on", pref.wake);
+    if (flags & DIRTY_COUNTER) s.SetInt("counter", pref.counter);
+    if (flags & DIRTY_CITY) s.SetInt("weather_city", pref.city);
 }
 
-static void AvatarTick(int64_t now) {
-    if (!avatar || lv_obj_has_flag(avatar, LV_OBJ_FLAG_HIDDEN))
-        return;
+// -----------------------------------------------------------------------------
+// 表情动画
+// -----------------------------------------------------------------------------
 
-    if (!blink_closed && now - last_blink >= 3400) {
-        blink_closed = true;
-        blink_end = now + 150;
+#if HAJIMI_APPS_ANIMATOR
 
-        for (int i = 0; i < 2; ++i) {
-            lv_obj_set_height(eyes[i], 2);
-            Visible(eye_lights[i], false);
-            Visible(eye_shines[i], false);
+struct EmotionClip {
+    const char* name;
+    int period;
+    const char* frames[16];
+};
+
+static const EmotionClip clips[] = {
+    {
+        "neutral", 350,
+        {
+            "neutral", "neutral", "neutral", "neutral",
+            "neutral_blink", "neutral", "neutral_2", "neutral_2",
+            "neutral_tilt", "neutral_3", "neutral_4", "neutral_5",
+            "neutral", "neutral", "neutral_blink", "neutral"
         }
-    } else if (blink_closed && now >= blink_end) {
-        blink_closed = false;
-        last_blink = now;
-
-        for (int i = 0; i < 2; ++i) {
-            lv_obj_set_height(eyes[i], 8);
-            Visible(eye_lights[i], true);
-            Visible(eye_shines[i], true);
+    },
+    {
+        "happy", 260,
+        {
+            "happy", "happy", "happy_wave", "happy_wave2",
+            "happy_wave", "happy_wave2", "happy_2", "happy",
+            "happy_shake", "happy_shake2", "happy_shake", "happy"
+        }
+    },
+    {
+        "laughing", 240,
+        {
+            "laughing", "laughing_2", "laughing_shake", "laughing_3",
+            "laughing_shake", "laughing_2", "laughing", "laughing",
+            "laughing_3", "laughing_shake", "laughing_2", "laughing"
+        }
+    },
+    {
+        "greeting", 260,
+        {
+            "greeting", "greeting_wave", "greeting_wave2", "greeting_wave",
+            "greeting_wave2", "greeting_2", "greeting_3", "greeting",
+            "greeting_wave", "greeting_wave2", "greeting_2", "greeting"
+        }
+    },
+    {
+        "loving", 300,
+        {
+            "loving", "loving", "loving_heart", "loving_heart2",
+            "loving_heart", "loving_2", "loving_2", "loving",
+            "loving_heart", "loving_heart2", "loving", "loving"
+        }
+    },
+    {
+        "sad", 400,
+        {
+            "sad", "sad", "sad_rain", "sad_rain1",
+            "sad_rain2", "sad_rain1", "sad_2", "sad_2",
+            "sad_rain", "sad_rain1", "sad_rain2", "sad"
+        }
+    },
+    {
+        "crying", 330,
+        {
+            "crying", "crying_2", "crying_3", "crying_2",
+            "crying", "crying_2", "crying_3", "crying_3",
+            "crying_2", "crying"
+        }
+    },
+    {
+        "melancholy", 450,
+        {
+            "melancholy", "melancholy", "melancholy1", "melancholy1",
+            "melancholy2", "melancholy_3", "melancholy2", "melancholy1",
+            "melancholy", "melancholy"
+        }
+    },
+    {
+        "relaxed", 410,
+        {
+            "relaxed", "relaxed", "relaxed_note1", "relaxed_note2",
+            "relaxed_2", "relaxed_2", "relaxed_note1", "relaxed_note2",
+            "relaxed", "relaxed"
+        }
+    },
+    {
+        "sleepy", 500,
+        {
+            "sleepy", "sleepy", "sleepy_2", "sleepy_2",
+            "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy_zzz2",
+            "sleepy_2", "sleepy", "sleepy", "sleepy"
+        }
+    },
+    {
+        "thinking", 380,
+        {
+            "thinking", "thinking", "thinking_tilt", "thinking_2",
+            "thinking_2", "thinking_3", "thinking_tilt", "thinking",
+            "thinking", "thinking_2", "thinking_3", "thinking"
+        }
+    },
+    {
+        "surprised", 280,
+        {
+            "surprised", "surprised_2", "surprised_3", "surprised_3",
+            "surprised_2", "surprised", "surprised", "surprised_2",
+            "surprised_3", "surprised"
+        }
+    },
+    {
+        "shocked", 250,
+        {
+            "shocked", "shocked_2", "shocked_3", "shocked_2",
+            "shocked", "shocked", "shocked_3", "shocked_2",
+            "shocked_3", "shocked"
+        }
+    },
+    {
+        "angry", 290,
+        {
+            "angry", "angry", "angry_2", "angry_3",
+            "angry_2", "angry_3", "angry", "angry",
+            "angry_2", "angry_3", "angry_2", "angry"
+        }
+    },
+    {
+        "funny", 260,
+        {
+            "funny", "funny_2", "funny_3", "funny_2",
+            "funny", "funny", "funny_3", "funny_2",
+            "funny_3", "funny"
+        }
+    },
+    {
+        "silly", 270,
+        {
+            "silly", "silly_2", "silly_3", "silly_3",
+            "silly_2", "silly", "silly_2", "silly_3",
+            "silly_2", "silly"
+        }
+    },
+    {
+        "cool", 350,
+        {
+            "cool", "cool", "cool_2", "cool_2",
+            "cool_3", "cool_2", "cool", "cool",
+            "cool_3", "cool"
+        }
+    },
+    {
+        "confident", 340,
+        {
+            "confident", "confident", "confident_2", "confident_3",
+            "confident_3", "confident_2", "confident", "confident",
+            "confident_2", "confident"
+        }
+    },
+    {
+        "embarrassed", 360,
+        {
+            "embarrassed", "embarrassed_2", "embarrassed_2",
+            "embarrassed_3", "embarrassed_3", "embarrassed_2",
+            "embarrassed", "embarrassed", "embarrassed_2",
+            "embarrassed"
+        }
+    },
+    {
+        "kissy", 300,
+        {
+            "kissy", "kissy_2", "kissy_3", "kissy_3",
+            "kissy_2", "kissy", "kissy", "kissy_2",
+            "kissy_3", "kissy"
+        }
+    },
+    {
+        "delicious", 330,
+        {
+            "delicious", "delicious_2", "delicious_3", "delicious_2",
+            "delicious", "delicious", "delicious_3", "delicious_2",
+            "delicious_3", "delicious"
+        }
+    },
+    {
+        "confused", 380,
+        {
+            "confused", "confused_2", "confused_2", "confused_3",
+            "confused_3", "confused_2", "confused", "confused",
+            "confused_2", "confused"
+        }
+    },
+    {
+        "winking", 250,
+        {
+            "winking", "winking_2", "winking_3", "winking_2",
+            "winking", "winking", "winking_2", "winking_3",
+            "winking_2", "winking"
         }
     }
-}
+};
 
-static void ClearCache() {
-    old_title.clear();
-    old_footer.clear();
-    old_body.clear();
-    old_value.clear();
-    old_info.clear();
-    old_action.clear();
+constexpr int CLIP_COUNT =
+    static_cast<int>(sizeof(clips) / sizeof(clips[0]));
 
-    for (auto& s : old_rows) s.clear();
-    for (auto& s : old_cards) s.clear();
-    for (auto& s : old_holes) s.clear();
+static_assert(CLIP_COUNT == 23, "Emotion table size mismatch");
 
-    drawn_selected = -1;
-    drawn_page = -1;
-    last_radius = -1;
-}
+struct Animator {
+    int clip = -1;
+    int step = 0;
+    int64_t next = 0;
+    const char* last = nullptr;
 
-static void CreateUI() {
-    if (root) return;
+    void Reset() {
+        clip = -1;
+        step = 0;
+        next = 0;
+        last = nullptr;
+    }
 
-    ClearCache();
+    void Tick(Display* d, const char* state, int64_t now) {
+        if (!d || !state) return;
 
-    normal_font = lv_obj_get_style_text_font(lv_screen_active(), LV_PART_MAIN);
-    if (!normal_font) normal_font = LV_FONT_DEFAULT;
+        int index = 0;
 
-    number_font = normal_font;
+        for (int i = 0; i < CLIP_COUNT; ++i) {
+            if (std::strcmp(clips[i].name, state) == 0) {
+                index = i;
+                break;
+            }
+        }
 
-#if defined(LV_FONT_MONTSERRAT_24) && LV_FONT_MONTSERRAT_24
-    number_font = &lv_font_montserrat_24;
-#elif defined(LV_FONT_MONTSERRAT_22) && LV_FONT_MONTSERRAT_22
-    number_font = &lv_font_montserrat_22;
-#elif defined(LV_FONT_MONTSERRAT_20) && LV_FONT_MONTSERRAT_20
-    number_font = &lv_font_montserrat_20;
-#elif defined(LV_FONT_MONTSERRAT_18) && LV_FONT_MONTSERRAT_18
-    number_font = &lv_font_montserrat_18;
+        if (clip != index) {
+            clip = index;
+            step = 0;
+            next = 0;
+        }
+
+        if (now < next) return;
+
+        const EmotionClip& c = clips[clip];
+
+        if (step >= 16 || !c.frames[step]) step = 0;
+
+        const char* frame = c.frames[step];
+
+        if (frame && (!last || std::strcmp(last, frame) != 0)) {
+            d->SetEmotion(frame);
+            last = frame;
+        }
+
+        ++step;
+
+        if (step >= 16 || !c.frames[step]) step = 0;
+
+        next = now + c.period;
+    }
+};
+
+Animator animator;
+
 #endif
 
-    root = Box(lv_screen_active(), 0, 0, 128, 160, BG, 0);
+static void HomeTick(int64_t now) {
+    if (!display || inside || IsGameActive()) return;
+    if (notice != NOTICE_NONE) return;
 
-    Box(root, 0, 0, 128, 22, HEADER, 0);
+    auto state = Application::GetInstance().GetDeviceState();
 
-    title_label = Label(root, 0, 0, 128, 22, WHITE);
-    PlaceLabel(title_label, 0, 0, 128, 22, normal_font);
+    if (state == kDeviceStateIdle) {
+        if (clear_home) {
+            display->SetStatus("");
+            display->SetChatMessage("system", "");
 
-    Box(root, 0, 136, 128, 1, 0xD7DFEC, 0);
-    Box(root, 0, 137, 128, 23, BLUE_LIGHT, 0);
+#if HAJIMI_APPS_ANIMATOR
+            animator.Reset();
+#else
+            display->SetEmotion("neutral");
+#endif
+            clear_home = false;
+        }
 
-    footer_label = Label(root, 0, 137, 128, 23, MUTED);
-    PlaceLabel(footer_label, 0, 137, 128, 23, normal_font);
+#if HAJIMI_APPS_ANIMATOR
+        animator.Tick(display,
+                      local_song_playing ? "relaxed" : "neutral",
+                      now);
+#endif
+    } else {
+        clear_home = true;
 
-    // 菜单左侧四行，右侧独立头像区
-    for (int i = 0; i < 4; ++i) {
-        rows[i] = Box(root, 2, 26 + i * 27, 77, 24, BLUE_LIGHT, 6);
-        row_marks[i] = Box(rows[i], 0, 5, 3, 14, PINK, 2);
-        row_labels[i] = Label(rows[i], 3, 0, 73, 24, INK);
-        PlaceLabel(row_labels[i], 3, 0, 73, 24, normal_font);
-        Visible(row_marks[i], false);
+#if HAJIMI_APPS_ANIMATOR
+        if (state == kDeviceStateListening) {
+            animator.Tick(display, "thinking", now);
+        } else {
+            // 其他设备状态交还原有语音及服务器表情逻辑。
+            animator.Reset();
+        }
+#else
+        (void)now;
+#endif
     }
-
-    // 四个独立圆点
-    for (int i = 0; i < 4; ++i) {
-        dots[i] = Box(root, 83 + i * 11, 116, 8, 8, BG, 4);
-        Border(dots[i], 0x879CB5, 1);
-    }
-
-    // 普通功能页
-    body_label = Label(root, 1, 27, 79, 23, INK);
-    value_label = Label(root, 1, 83, 126, 30, PINK, number_font);
-    info_label = Label(root, 1, 53, 79, 23, MUTED);
-    action_label = Label(root, 0, 113, 128, 22, MUTED);
-
-    MakeAvatar();
-
-    // 呼吸动画区域
-    breath_circle = Box(root, 8, 36, 60, 60, BLUE, 30);
-    breath_inner = Box(root, 14, 42, 48, 48, 0xE6F6FF, 24);
-    Visible(breath_circle, false);
-    Visible(breath_inner, false);
-
-    // 记忆翻牌，四列两行
-    for (int i = 0; i < 8; ++i) {
-        int x = 2 + (i % 4) * 19;
-        int y = 29 + (i / 4) * 34;
-        cards[i] = Box(root, x, y, 17, 30, BLUE_LIGHT, 4);
-        card_labels[i] = Label(cards[i], 0, 0, 17, 30, INK);
-        PlaceLabel(card_labels[i], 0, 0, 17, 30, normal_font);
-        Visible(cards[i], false);
-    }
-
-    // 打地鼠，三列三行
-    for (int i = 0; i < 9; ++i) {
-        int x = 3 + (i % 3) * 25;
-        int y = 26 + (i / 3) * 24;
-        holes[i] = Box(root, x, y, 22, 21, BLUE_LIGHT, 7);
-        hole_labels[i] = Label(holes[i], 0, 0, 22, 21, INK);
-        PlaceLabel(hole_labels[i], 0, 0, 22, 21, normal_font);
-        Visible(holes[i], false);
-    }
-
-    // 贪吃蛇，十列九行
-    snake_board = Box(root, 2, 28, 74, 67, 0xDCEAF2, 4);
-
-    for (int i = 0; i < SNAKE_MAX; ++i) {
-        int x = 2 + (i % SNAKE_W) * 7;
-        int y = 2 + (i / SNAKE_W) * 7;
-        snake_cells[i] = Box(snake_board, x, y, 6, 6, 0xF4FAFD, 1);
-        snake_colors[i] = 0;
-    }
-
-    Visible(snake_board, false);
-
-    // 木鱼
-    wood_body = Box(root, 7, 48, 62, 42, 0xA65B36, 21);
-    wood_center = Box(root, 10, 50, 56, 35, 0xD99558, 18);
-    wood_line = Box(root, 12, 65, 42, 5, 0x75432E, 3);
-    wood_stick = Box(root, 38, 31, 34, 5, 0xA76D45, 3);
-    wood_tip = Box(root, 29, 27, 16, 13, 0xC88047, 7);
-
-    Visible(wood_body, false);
-    Visible(wood_center, false);
-    Visible(wood_line, false);
-    Visible(wood_stick, false);
-    Visible(wood_tip, false);
 }
 
-static void HideGraphics() {
-    for (auto* o : rows) Visible(o, false);
-    for (auto* o : dots) Visible(o, false);
-    for (auto* o : cards) Visible(o, false);
-    for (auto* o : holes) Visible(o, false);
+// -----------------------------------------------------------------------------
+// 时间、日期
+// -----------------------------------------------------------------------------
 
-    Visible(snake_board, false);
-    Visible(breath_circle, false);
-    Visible(breath_inner, false);
+struct ClockData {
+    struct tm value{};
+    bool valid = false;
+    int64_t next = 0;
+};
 
-    Visible(wood_body, false);
-    Visible(wood_center, false);
-    Visible(wood_line, false);
-    Visible(wood_stick, false);
-    Visible(wood_tip, false);
+ClockData clock_data;
 
-    Visible(body_label, false);
-    Visible(value_label, false);
-    Visible(info_label, false);
-    Visible(action_label, false);
+static void UpdateClock(int64_t now) {
+    if (now < clock_data.next) return;
+
+    clock_data.next = now + 500;
+
+    time_t t = std::time(nullptr);
+    struct tm local{};
+
+    clock_data.valid =
+        localtime_r(&t, &local) != nullptr &&
+        local.tm_year >= 120 &&
+        local.tm_year < 300;
+
+    if (clock_data.valid) clock_data.value = local;
 }
 
-static void SetScreen(App app) {
-    current = app;
-    running = false;
-    last_radius = -1;
+static int DaysInMonth(int year, int month) {
+    static const int days[12] = {
+        31, 28, 31, 30, 31, 30,
+        31, 31, 30, 31, 30, 31
+    };
 
-    HideGraphics();
+    if (month == 2 &&
+        ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0))
+        return 29;
 
-    Visible(avatar, true);
+    return days[Clamp(month, 1, 12) - 1];
+}
 
-    if (app == MENU) {
-        lv_obj_set_pos(avatar, 81, 32);
-        SetText(title_label, old_title, "功能菜单");
-        SetText(footer_label, old_footer, "↑↓选择 #确认");
+static int Weekday(int year, int month, int day) {
+    static const int offset[12] = {
+        0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4
+    };
 
-        drawn_selected = -1;
-        drawn_page = -1;
+    int y = year;
+    if (month < 3) --y;
 
-        for (auto* o : dots) Visible(o, true);
+    return (y + y / 4 - y / 100 + y / 400 +
+            offset[month - 1] + day) % 7;
+}
+
+int calendar_month = 2026 * 12;
+int alarm_field = 0;
+int alarm_last_day = -1;
+int64_t alarm_edit_until = 0;
+int64_t water_due = 0;
+
+static void CalendarToday() {
+    if (clock_data.valid) {
+        calendar_month =
+            (clock_data.value.tm_year + 1900) * 12 +
+            clock_data.value.tm_mon;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Open-Meteo 天气
+// 没有定位接口，默认北京，天气页可用上下键切换预置城市。
+// -----------------------------------------------------------------------------
+
+struct City {
+    const char* name;
+    const char* lat;
+    const char* lon;
+};
+
+static const City cities[] = {
+    {"北京", "39.9042", "116.4074"},
+    {"上海", "31.2304", "121.4737"},
+    {"广州", "23.1291", "113.2644"},
+    {"深圳", "22.5431", "114.0579"},
+    {"杭州", "30.2741", "120.1551"},
+    {"南京", "32.0603", "118.7969"},
+    {"武汉", "30.5928", "114.3055"},
+    {"成都", "30.5728", "104.0668"},
+    {"重庆", "29.5630", "106.5516"},
+    {"西安", "34.3416", "108.9398"},
+    {"郑州", "34.7466", "113.6254"},
+    {"长沙", "28.2282", "112.9388"},
+    {"福州", "26.0745", "119.2965"},
+    {"厦门", "24.4798", "118.0894"},
+    {"济南", "36.6512", "117.1201"},
+    {"青岛", "36.0671", "120.3826"},
+    {"沈阳", "41.8057", "123.4315"},
+    {"哈尔滨", "45.8038", "126.5349"},
+    {"昆明", "25.0389", "102.7183"},
+    {"南宁", "22.8170", "108.3665"},
+    {"合肥", "31.8206", "117.2272"},
+    {"南昌", "28.6820", "115.8579"},
+    {"天津", "39.3434", "117.3616"},
+    {"海口", "20.0440", "110.1999"},
+    {"贵阳", "26.6470", "106.6302"},
+    {"石家庄", "38.0428", "114.5149"},
+    {"太原", "37.8706", "112.5489"},
+    {"兰州", "36.0611", "103.8343"},
+    {"乌鲁木齐", "43.8256", "87.6168"},
+    {"长春", "43.8171", "125.3235"},
+    {"大连", "38.9140", "121.6147"},
+    {"苏州", "31.2989", "120.5853"}
+};
+
+constexpr int CITY_COUNT =
+    static_cast<int>(sizeof(cities) / sizeof(cities[0]));
+
+struct WeatherCache {
+    int temperature = -999;
+    int code = -1;
+    int64_t next = 0;
+};
+
+WeatherCache weather_cache[CITY_COUNT];
+
+struct WeatherJob {
+    int city = 0;
+    int temperature = -999;
+    int code = -1;
+    char body[4096]{};
+    int length = 0;
+    bool overflow = false;
+};
+
+WeatherJob weather_job;
+
+// 0 空闲，1 请求中，2 已完成。
+std::atomic<int> weather_state{0};
+int64_t weather_request_at = 0;
+
+static esp_err_t WeatherEvent(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_DATA ||
+        !event->user_data || !event->data || event->data_len <= 0)
+        return ESP_OK;
+
+    auto* job = static_cast<WeatherJob*>(event->user_data);
+
+    if (job->length + event->data_len >=
+        static_cast<int>(sizeof(job->body))) {
+        job->overflow = true;
+        return ESP_OK;
+    }
+
+    std::memcpy(job->body + job->length,
+                event->data,
+                static_cast<size_t>(event->data_len));
+
+    job->length += event->data_len;
+    job->body[job->length] = '\0';
+
+    return ESP_OK;
+}
+
+static void FetchWeather() {
+    WeatherJob& job = weather_job;
+    const City& city = cities[job.city];
+
+    job.length = 0;
+    job.body[0] = '\0';
+    job.overflow = false;
+    job.temperature = -999;
+    job.code = -1;
+
+    char url[320];
+
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast"
+             "?latitude=%s&longitude=%s"
+             "&current=temperature_2m,weather_code"
+             "&temperature_unit=celsius",
+             city.lat, city.lon);
+
+    esp_http_client_config_t config{};
+    config.url = url;
+    config.timeout_ms = 6000;
+    config.buffer_size = 1024;
+    config.event_handler = WeatherEvent;
+    config.user_data = &job;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+
+    if (!client) return;
+
+    esp_err_t result = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+
+    esp_http_client_cleanup(client);
+
+    if (result != ESP_OK || status != 200 ||
+        job.overflow || job.length <= 0)
         return;
+
+    cJSON* json = cJSON_Parse(job.body);
+    if (!json) return;
+
+    cJSON* data = cJSON_GetObjectItemCaseSensitive(json, "current");
+
+    if (data) {
+        cJSON* temperature =
+            cJSON_GetObjectItemCaseSensitive(data, "temperature_2m");
+
+        cJSON* code =
+            cJSON_GetObjectItemCaseSensitive(data, "weather_code");
+
+        if (cJSON_IsNumber(temperature) &&
+            temperature->valuedouble >= -90.0 &&
+            temperature->valuedouble <= 70.0) {
+
+            job.temperature =
+                static_cast<int>(std::lround(temperature->valuedouble));
+
+            if (cJSON_IsNumber(code)) job.code = code->valueint;
+        }
     }
 
-    SetText(title_label, old_title, names[static_cast<int>(app)]);
-    SetText(footer_label, old_footer, "长按返回键返回");
+    cJSON_Delete(json);
+}
 
-    lv_obj_set_pos(avatar, 81, 25);
+static void WeatherTask(void*) {
+    FetchWeather();
+    weather_state.store(2);
+    vTaskDelete(nullptr);
+}
 
-    PlaceLabel(body_label, 0, 29, 80, 23, normal_font);
-    PlaceLabel(info_label, 0, 55, 80, 23, normal_font);
-    PlaceLabel(value_label, 0, 82, 128, 30, number_font);
-    PlaceLabel(action_label, 0, 113, 128, 22, normal_font);
+static void WeatherTick(int64_t now) {
+    if (weather_state.load() == 2) {
+        int i = weather_job.city;
 
-    TextColor(value_label, PINK);
-    TextColor(info_label, MUTED);
-    TextColor(body_label, INK);
+        weather_cache[i].temperature = weather_job.temperature;
+        weather_cache[i].code = weather_job.code;
+        weather_cache[i].next =
+            now + (weather_job.temperature == -999 ? 2 : 20) * MINUTE;
 
-    SetText(body_label, old_body, "");
-    SetText(value_label, old_value, "");
-    SetText(info_label, old_info, "");
-    SetText(action_label, old_action, "");
+        weather_state.store(0);
+    }
 
-    Visible(body_label, true);
-    Visible(info_label, true);
-    Visible(value_label, true);
-    Visible(action_label, true);
+    if (!inside || current != WEATHER || leaving) return;
+    if (weather_state.load() != 0) return;
+    if (now < weather_request_at) return;
 
-    switch (app) {
-    case CLOCK:
-        PlaceLabel(body_label, 0, 28, 80, 23, normal_font);
-        PlaceLabel(info_label, 0, 54, 80, 23, normal_font);
-        PlaceLabel(value_label, 0, 82, 128, 30, number_font);
-        break;
+    WeatherCache& cache = weather_cache[pref.city];
 
-    case WATER:
-        PlaceLabel(value_label, 0, 85, 128, 25, normal_font);
-        break;
+    if (now < cache.next) return;
 
-    case DICE:
-        PlaceLabel(value_label, 0, 82, 128, 30, number_font);
-        break;
+    weather_job.city = pref.city;
+    weather_state.store(1);
 
-    case MOLE:
-    case MEMORY:
-    case SNAKE:
-    case BREATH:
-    case MOKUGYO:
-        Visible(body_label, false);
-        Visible(info_label, false);
-        PlaceLabel(value_label, 0, 96, 128, 20, normal_font);
-        PlaceLabel(action_label, 0, 116, 128, 20, normal_font);
-
-        if (app == MOLE) {
-            for (auto* o : holes) Visible(o, true);
-        }
-
-        if (app == MEMORY) {
-            for (auto* o : cards) Visible(o, true);
-        }
-
-        if (app == SNAKE) {
-            Visible(snake_board, true);
-        }
-
-        if (app == BREATH) {
-            Visible(breath_circle, true);
-            Visible(breath_inner, true);
-        }
-
-        if (app == MOKUGYO) {
-            Visible(wood_body, true);
-            Visible(wood_center, true);
-            Visible(wood_line, true);
-            Visible(wood_stick, true);
-            Visible(wood_tip, true);
-        }
-        break;
-
-    default:
-        break;
+    if (xTaskCreate(WeatherTask, "hj_weather", 8192,
+                    nullptr, 2, nullptr) != pdPASS) {
+        weather_state.store(0);
+        cache.next = now + MINUTE;
     }
 }
 
-static void RenderMenu() {
-    int page = selected / PAGE_SIZE;
+static const char* WeatherName(int code) {
+    if (code == 0) return "晴";
+    if (code == 1 || code == 2) return "多云";
+    if (code == 3) return "阴";
+    if (code == 45 || code == 48) return "雾";
+    if (code >= 51 && code <= 57) return "毛毛雨";
+    if (code >= 61 && code <= 67) return "雨";
+    if (code >= 71 && code <= 77) return "雪";
+    if (code >= 80 && code <= 82) return "阵雨";
+    if (code == 85 || code == 86) return "阵雪";
+    if (code >= 95) return "雷雨";
+    return "天气";
+}
 
-    if (drawn_selected == selected && drawn_page == page)
+// -----------------------------------------------------------------------------
+// 功能状态
+// -----------------------------------------------------------------------------
+
+struct Timer {
+    int64_t duration = 0;
+    int64_t remaining = 0;
+    int64_t start = 0;
+    bool running = false;
+    bool finished = false;
+
+    void Reset(int64_t ms) {
+        duration = ms;
+        remaining = ms;
+        start = 0;
+        running = false;
+        finished = false;
+    }
+
+    int64_t Left(int64_t now) const {
+        int64_t left = remaining;
+        if (running) left -= now - start;
+        return left > 0 ? left : 0;
+    }
+
+    void Toggle(int64_t now) {
+        if (running) {
+            remaining = Left(now);
+            running = false;
+        } else {
+            if (remaining <= 0) remaining = duration;
+            start = now;
+            running = true;
+            finished = false;
+        }
+    }
+
+    bool Update(int64_t now) {
+        if (!running || Left(now) > 0) return false;
+
+        remaining = 0;
+        running = false;
+        finished = true;
+        return true;
+    }
+};
+
+Timer tomato;
+Timer countdown;
+bool tomato_rest = false;
+int countdown_minutes = 5;
+
+struct StopwatchData {
+    bool running = false;
+    int64_t start = 0;
+    int64_t elapsed = 0;
+    int64_t lap = 0;
+    int64_t lap_start = 0;
+    int lap_count = 0;
+
+    int64_t Value(int64_t now) const {
+        return elapsed + (running ? now - start : 0);
+    }
+
+    void Toggle(int64_t now) {
+        if (running) {
+            elapsed += now - start;
+            running = false;
+        } else {
+            start = now;
+            running = true;
+        }
+    }
+
+    void Reset() {
+        running = false;
+        start = 0;
+        elapsed = 0;
+        lap = 0;
+        lap_start = 0;
+        lap_count = 0;
+    }
+
+    void Lap(int64_t now) {
+        int64_t total = Value(now);
+        lap = total - lap_start;
+        lap_start = total;
+        if (lap_count < 999) ++lap_count;
+    }
+};
+
+StopwatchData stopwatch;
+
+int bpm = 100;
+bool metronome_on = false;
+int64_t beat_start = 0;
+int64_t beat_number = -1;
+
+int dice_mode = 0;
+int dice_result = 0;
+int dice_display = 1;
+bool dice_rolling = false;
+int64_t dice_end = 0;
+int64_t dice_next = 0;
+
+int mole_pos = 4;
+int mole_target = 4;
+int mole_score = 0;
+bool mole_running = false;
+bool mole_finished = false;
+int64_t mole_next = 0;
+int64_t mole_since = 0;
+int64_t mole_end = 0;
+
+int64_t breath_start = 0;
+int wood_count = 0;
+int64_t wood_hit = -1000;
+int64_t counter_changed = -1000;
+
+struct MemoryData {
+    int cards[8]{};
+    bool matched[8]{};
+    int flip[8]{};
+    int cursor = 0;
+    int first = -1;
+    int second = -1;
+    int pairs = 0;
+    int64_t hide_at = 0;
+};
+
+MemoryData memory;
+
+constexpr int SNAKE_W = 10;
+constexpr int SNAKE_H = 9;
+constexpr int SNAKE_MAX = SNAKE_W * SNAKE_H;
+
+struct SnakeData {
+    int body[SNAKE_MAX]{};
+    int length = 3;
+    int direction = 1;
+    int turn = 0;
+    int food = -1;
+    bool running = false;
+    bool over = false;
+    bool won = false;
+    int64_t next = 0;
+};
+
+SnakeData snake;
+
+// -----------------------------------------------------------------------------
+// 提醒
+// -----------------------------------------------------------------------------
+
+static void DismissNotice() {
+    if (notice == NOTICE_ALARM)
+        alarm_pending.store(false);
+
+    notice = NOTICE_NONE;
+    notice_until = 0;
+    notice_next_sound = 0;
+    clear_home = true;
+}
+
+static void ShowNotice(Notice type, int64_t now) {
+    if (notice == NOTICE_ALARM && type != NOTICE_ALARM)
         return;
 
-    for (int i = 0; i < PAGE_SIZE; ++i) {
-        int index = page * PAGE_SIZE + i;
-        bool valid = index < ITEM_COUNT;
-
-        Visible(rows[i], valid);
-        if (!valid) continue;
-
-        bool chosen = index == selected;
-
-        SetText(row_labels[i], old_rows[i], names[index]);
-
-        Color(rows[i], chosen ? 0xC4E6FA : BLUE_LIGHT);
-        TextColor(row_labels[i], chosen ? 0x253D5A : INK);
-        Visible(row_marks[i], chosen);
+    if (notice == NOTICE_WATER && type != NOTICE_WATER) {
+        water_pending.store(false);
+        water_due = now + MINUTE;
     }
 
-    if (page != drawn_page) {
-        for (int i = 0; i < PAGE_COUNT; ++i) {
-            bool chosen = i == page;
-            Color(dots[i], chosen ? PINK : BG);
-            Border(dots[i], chosen ? PINK : 0x879CB5, 1);
+    notice = type;
+    notice_until = now + (type == NOTICE_ALARM ? 30000 : 15000);
+    notice_next_sound = now + 4000;
+    sound_request = true;
+
+    if (type == NOTICE_ALARM)
+        alarm_pending.store(true);
+
+    if (type == NOTICE_WATER) {
+        water_pending.store(true);
+        notice_until = now + 30000;
+    }
+}
+
+static void AckWater(bool drank, int64_t now) {
+    water_pending.store(false);
+    water_due = now + (drank ? WATER_INTERVAL : WATER_SNOOZE);
+
+    if (notice == NOTICE_WATER)
+        DismissNotice();
+}
+
+static void SetWater(bool enabled, int64_t now) {
+    pref.water = enabled;
+    dirty |= DIRTY_WATER;
+    AckWater(true, now);
+}
+
+static void ReminderTick(int64_t now) {
+    int ack = water_ack.exchange(0);
+
+    if (ack != 0)
+        AckWater(ack == 1, now);
+
+    if (tomato.Update(now))
+        ShowNotice(NOTICE_TOMATO, now);
+
+    if (countdown.Update(now))
+        ShowNotice(NOTICE_COUNTDOWN, now);
+
+    if (clock_data.valid && pref.alarm &&
+        now >= alarm_edit_until) {
+
+        const struct tm& t = clock_data.value;
+        int day = (t.tm_year + 1900) * 400 + t.tm_yday;
+
+        if (t.tm_hour == pref.alarm_hour &&
+            t.tm_min == pref.alarm_minute &&
+            alarm_last_day != day) {
+
+            alarm_last_day = day;
+            ShowNotice(NOTICE_ALARM, now);
         }
     }
 
-    drawn_selected = selected;
-    drawn_page = page;
+    if (notice == NOTICE_ALARM &&
+        now >= notice_next_sound &&
+        now < notice_until) {
+        sound_request = true;
+        notice_next_sound = now + 4000;
+    }
+
+    if (notice != NOTICE_NONE && now >= notice_until) {
+        if (notice == NOTICE_WATER)
+            AckWater(false, now);
+        else
+            DismissNotice();
+    }
+
+    if (!pref.water || inside || open_request.load()) return;
+    if (notice != NOTICE_NONE || water_pending.load()) return;
+    if (now < water_due || IsGameActive() || local_song_playing) return;
+
+    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle)
+        return;
+
+    ShowNotice(NOTICE_WATER, now);
 }
 
-static void Content(const char* body, const char* info,
-                    const char* value, const char* action) {
-    SetText(body_label, old_body, body);
-    SetText(info_label, old_info, info);
-    SetText(value_label, old_value, value);
-    SetText(action_label, old_action, action);
-}
-
-static void FormatTime(char* out, size_t size, int64_t ms) {
-    if (ms < 0) ms = 0;
-    int seconds = static_cast<int>((ms + 999) / 1000);
-    snprintf(out, size, "%02d:%02d", seconds / 60, seconds % 60);
-}
+// -----------------------------------------------------------------------------
+// 记忆翻牌
+// -----------------------------------------------------------------------------
 
 static void ResetMemory() {
-    memory_pos = 0;
-    memory_a = -1;
-    memory_b = -1;
-    memory_pairs = 0;
-    memory_hide_at = 0;
+    memory = MemoryData{};
 
-    for (int i = 0; i < 8; ++i) {
-        memory_cards[i] = i % 4 + 1;
-        memory_matched[i] = false;
-    }
+    for (int i = 0; i < 8; ++i)
+        memory.cards[i] = i % 4;
 
     for (int i = 7; i > 0; --i) {
-        int j = static_cast<int>(esp_random() % (i + 1));
-        int t = memory_cards[i];
-        memory_cards[i] = memory_cards[j];
-        memory_cards[j] = t;
+        int j = Random(i + 1);
+        int temp = memory.cards[i];
+        memory.cards[i] = memory.cards[j];
+        memory.cards[j] = temp;
     }
 }
 
 static void FlipMemory(int64_t now) {
-    if (memory_pairs >= 4) {
+    if (memory.pairs == 4) {
         ResetMemory();
         return;
     }
 
-    if (memory_hide_at || memory_matched[memory_pos] ||
-        memory_a == memory_pos)
+    int i = memory.cursor;
+
+    if (memory.hide_at || memory.matched[i] ||
+        memory.first == i || memory.flip[i] != 0)
         return;
 
-    if (memory_a < 0) {
-        memory_a = memory_pos;
+    if (memory.first < 0) {
+        memory.first = i;
         return;
     }
 
-    memory_b = memory_pos;
+    if (memory.flip[memory.first] < 4) return;
 
-    if (memory_cards[memory_a] == memory_cards[memory_b]) {
-        memory_matched[memory_a] = true;
-        memory_matched[memory_b] = true;
-        ++memory_pairs;
-        memory_a = -1;
-        memory_b = -1;
-        want_sound = true;
+    memory.second = i;
+
+    if (memory.cards[memory.first] == memory.cards[i]) {
+        memory.matched[memory.first] = true;
+        memory.matched[i] = true;
+        ++memory.pairs;
+        memory.first = -1;
+        memory.second = -1;
+        sound_request = true;
     } else {
-        memory_hide_at = now + 850;
+        memory.hide_at = now + 950;
     }
 }
 
-static void DrawMemory(int64_t now) {
-    if (memory_hide_at && now >= memory_hide_at) {
-        memory_a = -1;
-        memory_b = -1;
-        memory_hide_at = 0;
+static void MemoryTick(int64_t now) {
+    if (memory.hide_at && now >= memory.hide_at) {
+        memory.hide_at = 0;
+        memory.first = -1;
+        memory.second = -1;
     }
 
     for (int i = 0; i < 8; ++i) {
-        bool opened = memory_matched[i] || i == memory_a || i == memory_b;
-        bool chosen = i == memory_pos;
+        bool open = memory.matched[i] ||
+                    i == memory.first || i == memory.second;
 
-        uint32_t bg = memory_matched[i] ? 0xBCE9D8 :
-                      opened ? 0xFFE0EC :
-                      chosen ? 0xB9DEF8 : 0xE3EAF4;
+        if (open && memory.flip[i] < 4)
+            ++memory.flip[i];
 
-        char text[8];
-
-        if (opened)
-            snprintf(text, sizeof(text), "%d", memory_cards[i]);
-        else
-            snprintf(text, sizeof(text), "?");
-
-        std::string state = text;
-        state += chosen ? "1" : "0";
-        state += memory_matched[i] ? "1" : "0";
-
-        static std::string drawn[8];
-
-        if (drawn[i] != state || old_cards[i] != text) {
-            drawn[i] = state;
-            Color(cards[i], bg);
-            Border(cards[i], chosen ? PINK : bg, chosen ? 2 : 0);
-            SetText(card_labels[i], old_cards[i], text);
-        }
+        if (!open && memory.flip[i] > 0)
+            --memory.flip[i];
     }
-
-    char buf[40];
-    if (memory_pairs >= 4)
-        snprintf(buf, sizeof(buf), "配对成功");
-    else
-        snprintf(buf, sizeof(buf), "已配对%d组", memory_pairs);
-
-    SetText(value_label, old_value, buf);
-    SetText(action_label, old_action,
-            memory_pairs >= 4 ? "#再来一次" : "↑↓选牌 #翻");
 }
 
-static bool SnakeContains(int pos, int count) {
+// -----------------------------------------------------------------------------
+// 贪吃蛇
+// -----------------------------------------------------------------------------
+
+static bool SnakeContains(int position, int count) {
     for (int i = 0; i < count; ++i) {
-        if (snake_body[i] == pos) return true;
+        if (snake.body[i] == position)
+            return true;
     }
     return false;
 }
 
-static void PlaceFood() {
-    if (snake_len >= SNAKE_MAX) {
-        snake_win = true;
-        snake_over = true;
-        running = false;
-        snake_food = -1;
+static void SnakeFood() {
+    if (snake.length >= SNAKE_MAX) {
+        snake.won = true;
+        snake.over = true;
+        snake.running = false;
+        snake.food = -1;
         return;
     }
 
-    int free_count = SNAKE_MAX - snake_len;
-    int target = static_cast<int>(esp_random() % free_count);
+    int target = Random(SNAKE_MAX - snake.length);
 
     for (int i = 0; i < SNAKE_MAX; ++i) {
-        if (SnakeContains(i, snake_len)) continue;
+        if (SnakeContains(i, snake.length)) continue;
+
         if (target-- == 0) {
-            snake_food = i;
+            snake.food = i;
             return;
         }
     }
 }
 
 static void ResetSnake() {
-    snake_len = 3;
-    snake_body[0] = 44;
-    snake_body[1] = 43;
-    snake_body[2] = 42;
-    snake_dir = 1;
-    snake_turn = 0;
-    snake_over = false;
-    snake_win = false;
-    running = false;
-    snake_next = Now() + 350;
-    PlaceFood();
-
-    for (int i = 0; i < SNAKE_MAX; ++i)
-        snake_colors[i] = -1;
+    snake = SnakeData{};
+    snake.body[0] = 44;
+    snake.body[1] = 43;
+    snake.body[2] = 42;
+    SnakeFood();
 }
 
-static void SnakeStep(int64_t now) {
-    if (!running || snake_over || now < snake_next) return;
+static void SnakeTick(int64_t now) {
+    if (!snake.running || snake.over || now < snake.next)
+        return;
 
-    int interval = 350 - (snake_len - 3) * 6;
-    if (interval < 150) interval = 150;
-    snake_next = now + interval;
+    int interval = Clamp(340 - (snake.length - 3) * 6, 130, 340);
+    snake.next = now + interval;
 
-    snake_dir = (snake_dir + snake_turn + 4) % 4;
-    snake_turn = 0;
+    snake.direction = Wrap(snake.direction + snake.turn, 4);
+    snake.turn = 0;
 
-    int x = snake_body[0] % SNAKE_W;
-    int y = snake_body[0] / SNAKE_W;
+    int x = snake.body[0] % SNAKE_W;
+    int y = snake.body[0] / SNAKE_W;
 
-    switch (snake_dir) {
+    switch (snake.direction) {
     case 0: --y; break;
     case 1: ++x; break;
     case 2: ++y; break;
@@ -844,601 +1235,2233 @@ static void SnakeStep(int64_t now) {
     }
 
     if (x < 0 || x >= SNAKE_W || y < 0 || y >= SNAKE_H) {
-        snake_over = true;
-        running = false;
-        want_sound = true;
+        snake.running = false;
+        snake.over = true;
+        sound_request = true;
         return;
     }
 
     int next = y * SNAKE_W + x;
-    bool eating = next == snake_food;
+    bool eating = next == snake.food;
 
-    if (SnakeContains(next, eating ? snake_len : snake_len - 1)) {
-        snake_over = true;
-        running = false;
-        want_sound = true;
+    if (SnakeContains(next, eating ? snake.length : snake.length - 1)) {
+        snake.running = false;
+        snake.over = true;
+        sound_request = true;
         return;
     }
 
-    if (eating && snake_len < SNAKE_MAX) ++snake_len;
+    if (eating && snake.length < SNAKE_MAX)
+        ++snake.length;
 
-    for (int i = snake_len - 1; i > 0; --i)
-        snake_body[i] = snake_body[i - 1];
+    for (int i = snake.length - 1; i > 0; --i)
+        snake.body[i] = snake.body[i - 1];
 
-    snake_body[0] = next;
+    snake.body[0] = next;
 
-    if (eating) PlaceFood();
+    if (eating) SnakeFood();
 }
 
-static void DrawSnake(int64_t now) {
-    SnakeStep(now);
-
-    int state[SNAKE_MAX]{};
-
-    if (snake_food >= 0 && snake_food < SNAKE_MAX)
-        state[snake_food] = 3;
-
-    for (int i = 0; i < snake_len; ++i)
-        state[snake_body[i]] = i == 0 ? 1 : 2;
-
-    constexpr uint32_t colors[] = {
-        0xF4FAFD, 0x347D77, 0x70C6AA, 0xF2779E
-    };
-
-    for (int i = 0; i < SNAKE_MAX; ++i) {
-        if (snake_colors[i] == state[i]) continue;
-        snake_colors[i] = state[i];
-        Color(snake_cells[i], colors[state[i]]);
-    }
-
-    char buf[48];
-
-    if (snake_win)
-        snprintf(buf, sizeof(buf), "挑战成功");
-    else if (snake_over)
-        snprintf(buf, sizeof(buf), "结束 %d分", snake_len - 3);
-    else
-        snprintf(buf, sizeof(buf), "得分 %d", snake_len - 3);
-
-    SetText(value_label, old_value, buf);
-
-    SetText(action_label, old_action,
-            snake_over ? "#重新开始" :
-            running ? "↑↓转向 #停" : "#开始游戏");
-}
+// -----------------------------------------------------------------------------
+// 其他功能更新
+// -----------------------------------------------------------------------------
 
 static void NewMole(int64_t now) {
     int previous = mole_target;
 
     do {
-        mole_target = static_cast<int>(esp_random() % 9);
+        mole_target = Random(9);
     } while (mole_target == previous);
 
-    int duration = 1800 - mole_score * 35;
-    if (duration < 750) duration = 750;
-
-    mole_next = now + duration;
+    mole_since = now;
+    mole_next = now + Clamp(1800 - mole_score * 35, 750, 1800);
 }
 
-static void DrawMole(int64_t now) {
-    if (running && now >= mole_end) {
-        running = false;
+static void MoleTick(int64_t now) {
+    if (!mole_running) return;
+
+    if (now >= mole_end) {
+        mole_running = false;
         mole_finished = true;
-        want_sound = true;
-    }
-
-    if (running && now >= mole_next)
-        NewMole(now);
-
-    static int drawn[9] = {
-        -1, -1, -1, -1, -1, -1, -1, -1, -1
-    };
-
-    for (int i = 0; i < 9; ++i) {
-        bool target = running && i == mole_target;
-        bool chosen = i == mole_pos;
-
-        int state = (target ? 1 : 0) | (chosen ? 2 : 0);
-
-        if (drawn[i] != state || old_holes[i].empty()) {
-            drawn[i] = state;
-
-            uint32_t bg = target ? 0xF6BA86 :
-                          chosen ? BLUE : 0xE1EAF1;
-
-            Color(holes[i], bg);
-            Border(holes[i], chosen ? PINK : bg, chosen ? 2 : 0);
-
-            SetText(hole_labels[i], old_holes[i], target ? "鼠" : "·");
-        }
-    }
-
-    char buf[48];
-
-    if (running) {
-        int sec = static_cast<int>((mole_end - now + 999) / 1000);
-        if (sec < 0) sec = 0;
-        snprintf(buf, sizeof(buf), "%d分 %d秒", mole_score, sec);
-    } else if (mole_finished) {
-        snprintf(buf, sizeof(buf), "得分 %d", mole_score);
-    } else {
-        snprintf(buf, sizeof(buf), "准备挑战");
-    }
-
-    SetText(value_label, old_value, buf);
-    SetText(action_label, old_action,
-            running ? "↑↓选择 #打" : "#开始游戏");
-}
-
-static void DrawBreath(int64_t now) {
-    int t = static_cast<int>((now - breath_start) % 14000);
-    int radius;
-    int seconds;
-    const char* phase;
-
-    if (t < 4000) {
-        phase = "吸气";
-        radius = 12 + t * 19 / 4000;
-        seconds = (4000 - t + 999) / 1000;
-    } else if (t < 6000) {
-        phase = "屏息";
-        radius = 31;
-        seconds = (6000 - t + 999) / 1000;
-    } else if (t < 12000) {
-        phase = "呼气";
-        radius = 31 - (t - 6000) * 19 / 6000;
-        seconds = (12000 - t + 999) / 1000;
-    } else {
-        phase = "放松";
-        radius = 12;
-        seconds = (14000 - t + 999) / 1000;
-    }
-
-    if (radius != last_radius) {
-        last_radius = radius;
-
-        int inner = radius - 5;
-
-        lv_obj_set_pos(breath_circle, 39 - radius, 61 - radius);
-        lv_obj_set_size(breath_circle, radius * 2, radius * 2);
-        lv_obj_set_style_radius(breath_circle, radius, 0);
-
-        lv_obj_set_pos(breath_inner, 39 - inner, 61 - inner);
-        lv_obj_set_size(breath_inner, inner * 2, inner * 2);
-        lv_obj_set_style_radius(breath_inner, inner, 0);
-    }
-
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%s %d秒", phase, seconds);
-
-    SetText(value_label, old_value, buf);
-    SetText(action_label, old_action, "跟随圆圈呼吸");
-}
-
-static void DrawWood(int64_t now) {
-    bool down = now < wood_flash_end;
-
-    if (down != wood_pressed) {
-        wood_pressed = down;
-
-        lv_obj_set_y(wood_stick, down ? 40 : 31);
-        lv_obj_set_y(wood_tip, down ? 36 : 27);
-        Color(wood_center, down ? 0xF1B67C : 0xD99558);
-    }
-
-    char buf[48];
-    snprintf(buf, sizeof(buf), "敲击%d次", wood_count);
-    SetText(value_label, old_value, buf);
-    SetText(action_label, old_action, "#敲击 ↑清零");
-}
-
-static esp_err_t WeatherEvent(esp_http_client_event_t* event) {
-    if (event->event_id == HTTP_EVENT_ON_DATA &&
-        event->user_data && event->data && event->data_len > 0) {
-        auto* result = static_cast<std::string*>(event->user_data);
-        if (result->size() + static_cast<size_t>(event->data_len) <= 24576)
-            result->append(static_cast<const char*>(event->data),
-                           event->data_len);
-    }
-    return ESP_OK;
-}
-
-static void WeatherTask(void*) {
-    std::string result;
-    result.reserve(4096);
-
-    esp_http_client_config_t config{};
-    config.url = "https://wttr.in/?format=j1";
-    config.timeout_ms = 5000;
-    config.crt_bundle_attach = esp_crt_bundle_attach;
-    config.event_handler = WeatherEvent;
-    config.user_data = &result;
-    config.buffer_size = 1024;
-
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-
-    int temp = -999;
-    int code = -1;
-
-    if (client) {
-        esp_http_client_set_header(client, "User-Agent", "curl/8.0");
-
-        esp_err_t err = esp_http_client_perform(client);
-
-        if (err == ESP_OK &&
-            esp_http_client_get_status_code(client) == 200 &&
-            !result.empty()) {
-            cJSON* json = cJSON_Parse(result.c_str());
-
-            if (json) {
-                cJSON* conditions =
-                    cJSON_GetObjectItemCaseSensitive(json, "current_condition");
-
-                cJSON* first = cJSON_GetArrayItem(conditions, 0);
-
-                if (first) {
-                    cJSON* t = cJSON_GetObjectItemCaseSensitive(first, "temp_C");
-                    cJSON* c = cJSON_GetObjectItemCaseSensitive(first, "weatherCode");
-
-                    int parsed = -999;
-
-                    if (cJSON_IsString(t) && t->valuestring &&
-                        sscanf(t->valuestring, "%d", &parsed) == 1 &&
-                        parsed >= -90 && parsed <= 70) {
-                        temp = parsed;
-                    } else if (cJSON_IsNumber(t)) {
-                        temp = t->valueint;
-                    }
-
-                    if (cJSON_IsString(c) && c->valuestring)
-                        sscanf(c->valuestring, "%d", &code);
-                    else if (cJSON_IsNumber(c))
-                        code = c->valueint;
-                }
-
-                cJSON_Delete(json);
-            }
-        }
-
-        esp_http_client_cleanup(client);
-    }
-
-    weather_code.store(code);
-    weather_temp.store(temp);
-    weather_busy.store(false);
-
-    vTaskDelete(nullptr);
-}
-
-static void RequestWeather(int64_t now) {
-    if (now < weather_next || weather_busy.exchange(true)) return;
-
-    weather_next = now + 15LL * 60000;
-
-    if (xTaskCreate(WeatherTask, "hj_weather", 8192,
-                    nullptr, 2, nullptr) != pdPASS) {
-        weather_busy.store(false);
-        weather_next = now + 60000;
-    }
-}
-
-static const char* WeatherName(int code) {
-    switch (code) {
-    case 113: return "晴";
-    case 116: return "多云";
-    case 119:
-    case 122: return "阴";
-    case 143:
-    case 248:
-    case 260: return "雾";
-    case 179:
-    case 182:
-    case 227:
-    case 230:
-    case 323:
-    case 326:
-    case 329:
-    case 332:
-    case 335:
-    case 338:
-    case 368:
-    case 371:
-    case 392:
-    case 395:
-        return "雪";
-    case 200:
-    case 386:
-    case 389:
-        return "雷雨";
-    default:
-        return code >= 176 ? "雨" : "";
-    }
-}
-
-static void DrawClock() {
-    char date[40];
-    char clock_text[24];
-    char weather[48];
-    char week[24];
-
-    time_t t = time(nullptr);
-    struct tm tmv{};
-
-    if (localtime_r(&t, &tmv) && tmv.tm_year >= 120) {
-        static const char* const weekdays[] = {
-            "星期日", "星期一", "星期二", "星期三",
-            "星期四", "星期五", "星期六"
-        };
-
-        snprintf(date, sizeof(date), "%d月%d日",
-                 tmv.tm_mon + 1, tmv.tm_mday);
-
-        snprintf(week, sizeof(week), "%s", weekdays[tmv.tm_wday]);
-
-        snprintf(clock_text, sizeof(clock_text), "%02d:%02d",
-                 tmv.tm_hour, tmv.tm_min);
-    } else {
-        snprintf(date, sizeof(date), "等待校时");
-        snprintf(week, sizeof(week), "网络时间");
-        snprintf(clock_text, sizeof(clock_text), "--:--");
-    }
-
-    int temp = weather_temp.load();
-    int code = weather_code.load();
-
-    if (temp >= -90 && temp <= 70) {
-        snprintf(weather, sizeof(weather), "%s %d度",
-                 WeatherName(code), temp);
-    } else {
-        snprintf(weather, sizeof(weather), "天气暂无");
-    }
-
-    Content(date, week, clock_text, weather);
-}
-
-static void ResetTomato() {
-    tomato_rest = false;
-    timer_finished = false;
-    timer_remaining = 25LL * 60000;
-    running = false;
-}
-
-static void ResetCountdown() {
-    timer_remaining = static_cast<int64_t>(countdown_minutes) * 60000;
-    timer_finished = false;
-    running = false;
-}
-
-static int64_t Remaining(int64_t now) {
-    int64_t value = timer_remaining;
-    if (running) value -= now - timer_start;
-    return value > 0 ? value : 0;
-}
-
-static void ToggleTimer(int64_t now) {
-    if (running) {
-        timer_remaining = Remaining(now);
-        running = false;
+        sound_request = true;
         return;
     }
 
-    if (timer_remaining <= 0) {
-        if (current == TOMATO) {
-            tomato_rest = !tomato_rest;
-            timer_remaining = (tomato_rest ? 5LL : 25LL) * 60000;
-        } else {
-            timer_remaining =
-                static_cast<int64_t>(countdown_minutes) * 60000;
-        }
-    }
-
-    timer_finished = false;
-    timer_start = now;
-    running = true;
+    if (now >= mole_next)
+        NewMole(now);
 }
 
-static void DrawTimer(int64_t now) {
-    int64_t left = Remaining(now);
+static void StartDice(int64_t now) {
+    if (dice_rolling) return;
 
-    if (running && left <= 0) {
-        running = false;
-        timer_finished = true;
-        timer_remaining = 0;
-        want_sound = true;
+    dice_rolling = true;
+    dice_end = now + 750;
+    dice_next = now;
+
+    int limit = dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999);
+    dice_result = 1 + Random(limit);
+}
+
+static void DiceTick(int64_t now) {
+    if (!dice_rolling) return;
+
+    if (now >= dice_end) {
+        dice_rolling = false;
+        dice_display = dice_result;
+        sound_request = true;
+        return;
     }
 
-    char buf[32];
-    FormatTime(buf, sizeof(buf), left);
-
-    if (current == TOMATO) {
-        Content(tomato_rest ? "休息时间" : "专注时间",
-                timer_finished ? "已完成" :
-                running ? "进行中" : "已暂停",
-                buf,
-                timer_finished ? "#下一轮" : "#启停 ↑重置");
-    } else {
-        Content("剩余时间",
-                timer_finished ? "时间到" :
-                running ? "计时中" : "调分钟",
-                buf,
-                running ? "#暂停" : "↑↓调整 #启");
+    if (now >= dice_next) {
+        dice_display = 1 + Random(
+            dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999));
+        dice_next = now + 75;
     }
 }
 
-static void DrawStopwatch(int64_t now) {
-    int64_t ms = stopwatch_elapsed;
-    if (running) ms += now - timer_start;
+static void MetronomeTick(int64_t now) {
+    if (!metronome_on) return;
 
-    int64_t seconds = ms / 1000;
-    int minutes = static_cast<int>((seconds / 60) % 100);
-    int sec = static_cast<int>(seconds % 60);
-    int tenth = static_cast<int>((ms / 100) % 10);
+    int64_t beat = (now - beat_start) * bpm / 60000;
 
-    char val[32];
-    char extra[40];
-
-    snprintf(val, sizeof(val), "%02d:%02d.%d", minutes, sec, tenth);
-
-    if (seconds >= 6000) {
-        snprintf(extra, sizeof(extra), "%lld分钟",
-                 static_cast<long long>(seconds / 60));
-    } else {
-        snprintf(extra, sizeof(extra), "累计时间");
+    if (beat != beat_number) {
+        beat_number = beat;
+        sound_request = true;
     }
-
-    Content(running ? "计时中" : "已暂停",
-            extra, val, "#启停 ↑清零");
 }
 
-static void DrawMetronome(int64_t now) {
-    if (running && now >= next_beat) {
-        int interval = 60000 / bpm;
-        if (next_beat <= 0) next_beat = now;
-        do {
-            next_beat += interval;
-        } while (next_beat <= now);
-        want_sound = true;
-    }
+static void FunctionTick(int64_t now) {
+    if (!inside || leaving) return;
 
-    char val[24];
-    snprintf(val, sizeof(val), "%d", bpm);
-
-    Content(running ? "播放中" : "已暂停",
-            "每分拍数", val, "↑↓调速 #启");
-}
-
-static void DrawDice() {
-    char val[24];
-
-    if (dice > 0)
-        snprintf(val, sizeof(val), "%d", dice);
-    else
-        snprintf(val, sizeof(val), "--");
-
-    Content(dice_mode == 0 ? "投骰子" : "随机抽签",
-            dice_mode == 0 ? "一至六" : "一至百",
-            val, "↑↓切换 #抽");
-}
-
-static void DrawWater(int64_t now) {
-    char val[48];
-
-    if (!water_enabled) {
-        snprintf(val, sizeof(val), "提醒已关闭");
-    } else if (water_pending.load()) {
-        snprintf(val, sizeof(val), "该喝水了");
-    } else {
-        int64_t remain = water_due - now;
-        if (remain < 0) remain = 0;
-
-        int minutes = static_cast<int>((remain + 59999) / 60000);
-        snprintf(val, sizeof(val), "还剩%d分钟", minutes);
-    }
-
-    Content("喝水间隔", "45分钟", val,
-            water_pending.load() ? "#已喝 ↑延后" : "↓开关 #已喝");
-}
-
-static void RenderApp(int64_t now) {
     switch (current) {
-    case MENU:
-        RenderMenu();
-        break;
-
-    case TOMATO:
-    case COUNTDOWN:
-        DrawTimer(now);
-        break;
-
-    case CLOCK:
-        DrawClock();
-        break;
-
     case METRONOME:
-        DrawMetronome(now);
+        MetronomeTick(now);
         break;
 
     case DICE:
-        DrawDice();
+        DiceTick(now);
         break;
 
     case MOLE:
-        DrawMole(now);
-        break;
-
-    case WATER:
-        DrawWater(now);
-        break;
-
-    case STOPWATCH:
-        DrawStopwatch(now);
-        break;
-
-    case BREATH:
-        DrawBreath(now);
+        MoleTick(now);
         break;
 
     case MEMORY:
-        DrawMemory(now);
+        MemoryTick(now);
         break;
 
     case SNAKE:
-        DrawSnake(now);
+        SnakeTick(now);
         break;
 
-    case MOKUGYO:
-        DrawWood(now);
+    default:
+        break;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LVGL 矢量绘制
+// 所有图案直接使用 LVGL 绘制描述符。
+// 图标统一采用 64x64 设计坐标，最终输出整数像素。
+// -----------------------------------------------------------------------------
+
+struct Pen {
+    lv_layer_t* layer;
+    int ox;
+    int oy;
+    int size;
+
+    int X(int x) const {
+        return ox + (x * size + 32) / 64;
+    }
+
+    int Y(int y) const {
+        return oy + (y * size + 32) / 64;
+    }
+
+    int S(int n) const {
+        return Larger(1, (n * size + 32) / 64);
+    }
+
+    void RawRect(int x, int y, int w, int h,
+                 uint32_t color, int radius = 0) const {
+        if (w <= 0 || h <= 0) return;
+
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+
+        d.bg_color = lv_color_hex(color);
+        d.bg_opa = LV_OPA_COVER;
+        d.radius = radius;
+        d.border_width = 0;
+
+        lv_area_t a{};
+        a.x1 = x;
+        a.y1 = y;
+        a.x2 = x + w - 1;
+        a.y2 = y + h - 1;
+
+        lv_draw_rect(layer, &d, &a);
+    }
+
+    void Rect(int x, int y, int w, int h,
+              uint32_t color, int radius = 0) const {
+        int x1 = X(x);
+        int y1 = Y(y);
+        int x2 = X(x + w);
+        int y2 = Y(y + h);
+
+        RawRect(x1, y1,
+                Larger(1, x2 - x1),
+                Larger(1, y2 - y1),
+                color,
+                radius ? S(radius) : 0);
+    }
+
+    void Circle(int x, int y, int r, uint32_t color) const {
+        int radius = S(r);
+        RawRect(X(x) - radius, Y(y) - radius,
+                radius * 2, radius * 2, color, radius);
+    }
+
+    void Line(int x1, int y1, int x2, int y2,
+              uint32_t color, int width = 3) const {
+        lv_draw_line_dsc_t d;
+        lv_draw_line_dsc_init(&d);
+
+        d.p1.x = X(x1);
+        d.p1.y = Y(y1);
+        d.p2.x = X(x2);
+        d.p2.y = Y(y2);
+        d.color = lv_color_hex(color);
+        d.width = S(width);
+        d.opa = LV_OPA_COVER;
+        d.round_start = 1;
+        d.round_end = 1;
+
+        lv_draw_line(layer, &d);
+    }
+
+    void Hand(int x, int y, int length,
+              int degree, uint32_t color, int width) const {
+        double a = degree * PI / 180.0;
+
+        int dx = static_cast<int>(std::lround(std::sin(a) * length));
+        int dy = static_cast<int>(std::lround(std::cos(a) * length));
+
+        Line(x, y, x + dx, y - dy, color, width);
+    }
+};
+
+static void SegmentDigit(const Pen& p,
+                         int x, int y, int w, int h,
+                         int t, char ch, uint32_t color) {
+    static const unsigned masks[10] = {
+        0x3F, 0x06, 0x5B, 0x4F, 0x66,
+        0x6D, 0x7D, 0x07, 0x7F, 0x6F
+    };
+
+    if (ch == ':') {
+        p.RawRect(x, y + h / 4, t, t, color, t / 2);
+        p.RawRect(x, y + 3 * h / 4 - t / 2, t, t, color, t / 2);
+        return;
+    }
+
+    if (ch == '.') {
+        p.RawRect(x, y + h - t, t, t, color, t / 2);
+        return;
+    }
+
+    if (ch == '-') {
+        p.RawRect(x, y + (h - t) / 2, w, t, color, t / 2);
+        return;
+    }
+
+    if (ch < '0' || ch > '9') return;
+
+    unsigned m = masks[ch - '0'];
+
+    int half = h / 2;
+    int middle = (h - t) / 2;
+    int radius = t > 1 ? t / 2 : 0;
+
+    if (m & 0x01)
+        p.RawRect(x + 1, y, w - 2, t, color, radius);
+
+    if (m & 0x02)
+        p.RawRect(x + w - t, y + 1, t, half - 1, color, radius);
+
+    if (m & 0x04)
+        p.RawRect(x + w - t, y + half, t,
+                  h - half - 1, color, radius);
+
+    if (m & 0x08)
+        p.RawRect(x + 1, y + h - t, w - 2, t, color, radius);
+
+    if (m & 0x10)
+        p.RawRect(x, y + half, t, h - half - 1, color, radius);
+
+    if (m & 0x20)
+        p.RawRect(x, y + 1, t, half - 1, color, radius);
+
+    if (m & 0x40)
+        p.RawRect(x + 1, y + middle, w - 2, t, color, radius);
+}
+
+static void DrawDial(const Pen& p, int seconds,
+                     bool second_hand, int cx, int cy, int radius) {
+    p.Circle(cx, cy, radius, INK);
+    p.Circle(cx, cy, radius - 3, WHITE);
+
+    for (int i = 0; i < 12; ++i) {
+        double a = i * PI / 6.0;
+        int r = radius - 6;
+
+        int x = cx + static_cast<int>(
+            std::lround(std::sin(a) * r));
+
+        int y = cy - static_cast<int>(
+            std::lround(std::cos(a) * r));
+
+        p.Circle(x, y, i % 3 == 0 ? 2 : 1, MUTED);
+    }
+
+    int hour = (seconds / 3600) % 12;
+    int minute = (seconds / 60) % 60;
+    int second = seconds % 60;
+
+    p.Hand(cx, cy, radius * 45 / 100,
+           hour * 30 + minute / 2, INK, 4);
+
+    p.Hand(cx, cy, radius * 68 / 100,
+           minute * 6 + second / 10, BLUE, 3);
+
+    if (second_hand)
+        p.Hand(cx, cy, radius * 75 / 100, second * 6, RED, 2);
+
+    p.Circle(cx, cy, 3, RED);
+}
+
+static void DrawSun(const Pen& p, int cx, int cy,
+                    int radius, int phase) {
+    for (int i = 0; i < 8; ++i) {
+        double a = (i * 45 + phase) * PI / 180.0;
+
+        int x1 = cx + static_cast<int>(
+            std::lround(std::cos(a) * (radius + 3)));
+
+        int y1 = cy + static_cast<int>(
+            std::lround(std::sin(a) * (radius + 3)));
+
+        int x2 = cx + static_cast<int>(
+            std::lround(std::cos(a) * (radius + 7)));
+
+        int y2 = cy + static_cast<int>(
+            std::lround(std::sin(a) * (radius + 7)));
+
+        p.Line(x1, y1, x2, y2, ORANGE, 3);
+    }
+
+    p.Circle(cx, cy, radius, ORANGE);
+    p.Circle(cx, cy, radius - 2, GOLD);
+}
+
+static void DrawCloud(const Pen& p, int x, int y, uint32_t color) {
+    p.Rect(x, y + 10, 43, 15, MUTED, 8);
+    p.Circle(x + 12, y + 11, 10, MUTED);
+    p.Circle(x + 25, y + 8, 13, MUTED);
+    p.Circle(x + 35, y + 14, 8, MUTED);
+
+    p.Rect(x + 2, y + 11, 39, 12, color, 6);
+    p.Circle(x + 12, y + 11, 8, color);
+    p.Circle(x + 25, y + 8, 11, color);
+    p.Circle(x + 34, y + 14, 7, color);
+}
+
+static void DrawPips(const Pen& p, int value) {
+    value = Clamp(value, 1, 6);
+
+    if (value == 1 || value == 3 || value == 5)
+        p.Circle(32, 32, 5, value == 1 ? RED : INK);
+
+    if (value >= 2) {
+        p.Circle(19, 19, 4, INK);
+        p.Circle(45, 45, 4, INK);
+    }
+
+    if (value >= 4) {
+        p.Circle(45, 19, 4, INK);
+        p.Circle(19, 45, 4, INK);
+    }
+
+    if (value == 6) {
+        p.Circle(19, 32, 4, INK);
+        p.Circle(45, 32, 4, INK);
+    }
+}
+
+static void DrawIcon(const Pen& p, int id, int a, int b) {
+    switch (id) {
+    case HONEY: {
+        p.Rect(10, 16, 44, 42, BROWN, 12);
+        p.Rect(13, 19, 38, 36, 0xF6AC36, 10);
+        p.Rect(16, 8, 32, 13, BROWN, 4);
+        p.Rect(18, 10, 28, 8, GOLD, 3);
+        p.Rect(13, 18, 38, 8, 0xFFD868, 4);
+        p.Rect(19, 21, 6, 12, 0xFFD868, 3);
+        p.Rect(36, 21, 7, 8, 0xFFD868, 3);
+        p.Circle(32, 40, 11, 0xFFF3CE);
+        p.Circle(28, 38, 4, SKY);
+        p.Circle(36, 38, 4, SKY);
+        p.Rect(25, 39, 14, 7, 0xF0992D, 4);
+        p.Line(30, 40, 30, 45, BROWN, 2);
+        p.Line(35, 40, 35, 45, BROWN, 2);
         break;
     }
 
-    AvatarTick(now);
+    case TOMATO: {
+        p.Circle(24, 35, 20, 0xB94448);
+        p.Circle(40, 35, 20, 0xB94448);
+        p.Circle(24, 34, 18, RED);
+        p.Circle(40, 34, 18, RED);
+        p.Rect(20, 27, 24, 28, RED, 12);
+        p.Line(31, 18, 30, 6, GREEN, 5);
+        p.Line(31, 17, 18, 11, GREEN, 6);
+        p.Line(31, 17, 45, 10, GREEN, 6);
+        p.Line(31, 17, 42, 22, GREEN, 5);
+        p.Line(31, 17, 21, 23, GREEN, 5);
+        p.Line(15, 28, 19, 24, 0xFFC4B9, 4);
+
+        p.Circle(33, 37, 12, WHITE);
+        p.Hand(33, 37, 7, a < 0 ? 0 : a, INK, 3);
+        p.Hand(33, 37, 6, 105, RED, 3);
+        p.Circle(33, 37, 2, INK);
+        break;
+    }
+
+    case CLOCK_PAGE:
+        DrawDial(p, a < 0 ? 36630 : a, true, 32, 32, 29);
+        break;
+
+    case WEATHER: {
+        int code = a;
+        int phase = b < 0 ? 0 : b;
+
+        if (code == 0) {
+            DrawSun(p, 32, 32, 20, phase);
+        } else {
+            if (code < 3)
+                DrawSun(p, 23, 22, 12, phase);
+
+            bool precipitation = code >= 51;
+
+            DrawCloud(p, 15, precipitation ? 20 : 27,
+                      code >= 3 ? 0xCADCEB : WHITE);
+
+            if (code >= 95) {
+                p.Line(35, 44, 27, 52, GOLD, 5);
+                p.Line(27, 52, 35, 52, GOLD, 4);
+                p.Line(35, 52, 29, 60, GOLD, 5);
+            } else if ((code >= 71 && code <= 77) ||
+                       code == 85 || code == 86) {
+                for (int i = 0; i < 3; ++i)
+                    p.Circle(23 + i * 13, 52 + (i % 2) * 4, 3, SKY);
+            } else if (precipitation) {
+                for (int i = 0; i < 3; ++i)
+                    p.Line(26 + i * 12, 48, 22 + i * 12, 57, BLUE, 3);
+            }
+        }
+        break;
+    }
+
+    case METRONOME: {
+        int swing = a < -20 ? -10 : Clamp(a, -19, 19);
+
+        p.Line(23, 9, 10, 54, BROWN, 7);
+        p.Line(41, 9, 54, 54, BROWN, 7);
+
+        for (int y = 10; y <= 53; y += 3) {
+            int width = 8 + (y - 10) * 13 / 43;
+            p.Line(32 - width, y, 32 + width, y, WOOD, 4);
+        }
+
+        p.Rect(22, 6, 20, 7, BROWN, 3);
+        p.Rect(7, 52, 50, 8, BROWN, 3);
+        p.Rect(25, 13, 14, 36, 0xFFF0D8, 3);
+
+        for (int i = 0; i < 5; ++i)
+            p.Line(27, 17 + i * 6, 33, 17 + i * 6, MUTED, 1);
+
+        p.Line(32, 48, 32 + swing, 8, DARK, 3);
+        p.Circle(32 + swing * 3 / 5, 24, 5, RED);
+        p.Circle(32, 48, 5, DARK);
+        p.Circle(32, 48, 2, GOLD);
+        break;
+    }
+
+    case DICE: {
+        p.Rect(5, 5, 54, 54, INK, 12);
+        p.Rect(8, 8, 48, 48, WHITE, 10);
+        DrawPips(p, a < 1 ? 5 : a);
+        break;
+    }
+
+    case MOLE: {
+        int lift = a < 0 ? 24 : Clamp(a, 0, 24);
+
+        p.Rect(4, 43, 56, 16, 0xA16D44, 8);
+        p.Rect(9, 45, 46, 10, 0x68412F, 5);
+
+        if (lift > 0) {
+            int y = 39 - lift;
+
+            p.Circle(17, y + 4, 6, BROWN);
+            p.Circle(47, y + 4, 6, BROWN);
+            p.Circle(17, y + 4, 3, 0xEAB292);
+            p.Circle(47, y + 4, 3, 0xEAB292);
+
+            p.Rect(13, y, 38, 51 - y, 0xAE7350, 17);
+            p.Circle(24, y + 12, 3, DARK);
+            p.Circle(40, y + 12, 3, DARK);
+            p.Rect(23, y + 16, 18, 11, 0xF4CBA5, 6);
+            p.Circle(32, y + 17, 4, 0x59382C);
+            p.Rect(29, y + 22, 6, 5, WHITE, 1);
+        }
+
+        p.Rect(5, 51, 54, 9, 0xBF8954, 5);
+        break;
+    }
+
+    case WATER: {
+        int level = a < 0 ? 65 : Clamp(a, 0, 100);
+
+        p.Rect(11, 7, 42, 51, BLUE, 8);
+        p.Rect(14, 10, 36, 45, WHITE, 6);
+
+        int height = level * 39 / 100;
+
+        if (height > 0) {
+            p.Rect(16, 53 - height, 32, height, SKY, 4);
+            p.Rect(16, 53 - height, 32, Smaller(5, height), BLUE, 3);
+
+            if (height > 15) {
+                p.Circle(24, 46, 3, WHITE);
+                p.Circle(38, 41, 2, WHITE);
+            }
+        }
+
+        p.Line(9, 8, 55, 8, BLUE, 4);
+        p.Line(20, 15, 20, 26, 0xC9ECFD, 3);
+        break;
+    }
+
+    case STOPWATCH: {
+        p.Rect(24, 2, 16, 7, INK, 3);
+        p.Rect(28, 7, 8, 7, BLUE, 2);
+        p.Line(46, 16, 51, 10, INK, 5);
+
+        p.Circle(32, 36, 25, BLUE);
+        p.Circle(32, 36, 21, WHITE);
+
+        for (int i = 0; i < 12; ++i) {
+            double r = i * PI / 6.0;
+            int x = 32 + static_cast<int>(std::lround(std::sin(r) * 17));
+            int y = 36 - static_cast<int>(std::lround(std::cos(r) * 17));
+            p.Circle(x, y, i % 3 == 0 ? 2 : 1, MUTED);
+        }
+
+        p.Hand(32, 36, 17, a < 0 ? 45 : a, RED, 3);
+        p.Circle(32, 36, 3, INK);
+        break;
+    }
+
+    case COUNTDOWN: {
+        int percent = a < 0 ? 55 : Clamp(a, 0, 100);
+
+        p.Rect(10, 4, 44, 7, BROWN, 3);
+        p.Rect(10, 53, 44, 7, BROWN, 3);
+
+        p.Line(16, 12, 16, 20, BLUE, 3);
+        p.Line(48, 12, 48, 20, BLUE, 3);
+        p.Line(16, 20, 32, 32, BLUE, 3);
+        p.Line(48, 20, 32, 32, BLUE, 3);
+        p.Line(32, 32, 16, 45, BLUE, 3);
+        p.Line(32, 32, 48, 45, BLUE, 3);
+        p.Line(16, 45, 16, 52, BLUE, 3);
+        p.Line(48, 45, 48, 52, BLUE, 3);
+
+        int top = 17 + (100 - percent) * 11 / 100;
+
+        for (int y = top; y < 29; y += 2) {
+            int w = Larger(1, 29 - y);
+            p.Line(32 - w, y, 32 + w, y, GOLD, 3);
+        }
+
+        int bottom = 49 - (100 - percent) * 11 / 100;
+
+        for (int y = bottom; y <= 50; y += 2) {
+            int w = Smaller(13, 3 + y - bottom);
+            p.Line(32 - w, y, 32 + w, y, ORANGE, 3);
+        }
+
+        if (percent > 0) p.Line(32, 30, 32, 39, GOLD, 2);
+        break;
+    }
+
+    case BREATH: {
+        int radius = a < 0 ? 15 : Clamp(a, 9, 18);
+
+        for (int i = 0; i < 6; ++i) {
+            double angle = i * PI / 3.0;
+
+            int x = 32 + static_cast<int>(
+                std::lround(std::cos(angle) * radius));
+
+            int y = 32 + static_cast<int>(
+                std::lround(std::sin(angle) * radius));
+
+            p.Circle(x, y, 11, i % 2 ? 0xA7D9F7 : 0x9ADDCF);
+        }
+
+        p.Circle(32, 32, 13, WHITE);
+        p.Circle(32, 32, 9, GOLD);
+        break;
+    }
+
+    case MEMORY: {
+        p.Rect(6, 8, 34, 44, PURPLE, 6);
+        p.Rect(9, 11, 28, 38, LAVENDER, 4);
+        p.Rect(24, 14, 34, 44, BLUE, 6);
+        p.Rect(27, 17, 28, 38, WHITE, 4);
+
+        p.Circle(36, 32, 6, PINK);
+        p.Circle(46, 32, 6, PINK);
+        p.Line(33, 35, 41, 44, PINK, 6);
+        p.Line(49, 35, 41, 44, PINK, 6);
+        p.Line(36, 35, 46, 35, PINK, 6);
+        break;
+    }
+
+    case SNAKE: {
+        p.Line(11, 49, 41, 49, GREEN, 12);
+        p.Line(41, 49, 41, 32, GREEN, 12);
+        p.Line(41, 32, 21, 32, GREEN, 12);
+        p.Line(21, 32, 21, 15, GREEN, 12);
+        p.Line(21, 15, 42, 15, GREEN, 12);
+
+        p.Rect(34, 6, 23, 19, 0x25896F, 8);
+        p.Circle(48, 12, 3, WHITE);
+        p.Circle(48, 12, 2, DARK);
+        p.Line(56, 18, 61, 18, RED, 2);
+
+        p.Circle(14, 48, 3, MINT);
+        p.Circle(25, 48, 3, MINT);
+        p.Circle(40, 38, 3, MINT);
+        p.Circle(21, 22, 3, MINT);
+        p.Circle(53, 47, 6, RED);
+        p.Line(53, 41, 56, 37, GREEN, 2);
+        break;
+    }
+
+    case MOKUGYO: {
+        int hit = a < 0 ? 0 : Clamp(a, 0, 12);
+
+        p.Rect(4, 25, 56, 34, BROWN, 17);
+        p.Rect(7, 27, 50, 28, WOOD, 14);
+        p.Rect(12, 29, 39, 18, 0xEAA86A, 9);
+
+        p.Circle(20, 41, 7, BROWN);
+        p.Circle(43, 41, 7, BROWN);
+        p.Line(20, 41, 43, 41, 0x6C402B, 4);
+        p.Line(14, 51, 49, 51, 0xBE7843, 3);
+
+        p.Line(26, 13 + hit, 57, 5 + hit, BROWN, 5);
+        p.Circle(20, 15 + hit, 9, BROWN);
+        p.Circle(19, 14 + hit, 7, 0xE1A262);
+        p.Circle(17, 12 + hit, 3, 0xF5CD91);
+        break;
+    }
+
+    case ALARM: {
+        p.Circle(15, 14, 11, RED);
+        p.Circle(49, 14, 11, RED);
+
+        p.Line(19, 10, 44, 10, INK, 3);
+        p.Line(17, 50, 11, 59, INK, 5);
+        p.Line(47, 50, 53, 59, INK, 5);
+
+        DrawDial(p, a < 0 ? 25200 : a, false, 32, 34, 24);
+        break;
+    }
+
+    case CALENDAR: {
+        p.Rect(5, 9, 54, 49, INK, 7);
+        p.Rect(8, 12, 48, 43, WHITE, 5);
+        p.Rect(8, 12, 48, 13, RED, 4);
+        p.Rect(15, 4, 6, 14, MUTED, 3);
+        p.Rect(43, 4, 6, 14, MUTED, 3);
+
+        for (int i = 0; i < 6; ++i) {
+            int x = 15 + (i % 3) * 13;
+            int y = 30 + (i / 3) * 12;
+
+            p.Rect(x, y, 8, 7, i == 4 ? RED : BLUE, 2);
+        }
+        break;
+    }
+
+    case COUNTER: {
+        p.Rect(16, 4, 32, 12, INK, 6);
+        p.Rect(20, 7, 24, 6, SKY, 3);
+        p.Rect(6, 13, 52, 47, BLUE, 10);
+        p.Rect(10, 17, 44, 38, LIGHT, 7);
+        p.Rect(14, 21, 36, 16, DARK, 3);
+
+        for (int i = 0; i < 3; ++i) {
+            p.Rect(18 + i * 10, 24, 8, 10, MINT, 2);
+            p.Rect(20 + i * 10, 26, 4, 6, DARK, 1);
+        }
+
+        p.Circle(32, 46, 7, RED);
+        p.Circle(32, 45, 4, 0xFFB9B1);
+        break;
+    }
+
+    case SETTINGS_PAGE: {
+        int rotation = a < 0 ? 0 : a;
+
+        for (int i = 0; i < 8; ++i) {
+            double angle = (i * 45 + rotation) * PI / 180.0;
+
+            int x1 = 32 + static_cast<int>(
+                std::lround(std::cos(angle) * 18));
+
+            int y1 = 32 + static_cast<int>(
+                std::lround(std::sin(angle) * 18));
+
+            int x2 = 32 + static_cast<int>(
+                std::lround(std::cos(angle) * 26));
+
+            int y2 = 32 + static_cast<int>(
+                std::lround(std::sin(angle) * 26));
+
+            p.Line(x1, y1, x2, y2, MUTED, 10);
+        }
+
+        p.Circle(32, 32, 23, MUTED);
+        p.Circle(32, 32, 17, 0x88A7C6);
+        p.Circle(32, 32, 12, INK);
+        p.Circle(32, 32, 8, WHITE);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LVGL 对象池
+// -----------------------------------------------------------------------------
+
+enum GraphicType {
+    GRAPH_DIGIT = 100,
+    GRAPH_MONTH,
+    GRAPH_SNAKE,
+    GRAPH_BREATH,
+    GRAPH_CARD_BACK
+};
+
+struct Node {
+    lv_obj_t* obj = nullptr;
+    int x = -32768;
+    int y = -32768;
+    int w = -1;
+    int h = -1;
+
+    bool used = false;
+    bool shown = false;
+
+    void Init(lv_obj_t* parent, bool label = false) {
+        obj = label ? lv_label_create(parent) : lv_obj_create(parent);
+
+        lv_obj_remove_style_all(obj);
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_set_style_pad_all(obj, 0, 0);
+        lv_obj_set_style_border_width(obj, 0, 0);
+        lv_obj_set_style_shadow_width(obj, 0, 0);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+    }
+
+    bool Place(int nx, int ny, int nw, int nh) {
+        used = true;
+
+        bool changed = false;
+
+        if (x != nx || y != ny) {
+            x = nx;
+            y = ny;
+            lv_obj_set_pos(obj, x, y);
+            changed = true;
+        }
+
+        if (w != nw || h != nh) {
+            w = nw;
+            h = nh;
+            lv_obj_set_size(obj, w, h);
+            changed = true;
+        }
+
+        if (!shown) {
+            shown = true;
+            lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    void Finish() {
+        if (!used && shown) {
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            shown = false;
+        }
+
+        used = false;
+    }
+};
+
+struct Rectangle : Node {
+    uint32_t color = 0xFFFFFFFF;
+    uint32_t border = 0xFFFFFFFF;
+    int radius = -1;
+    int border_width = -1;
+
+    void Put(int nx, int ny, int nw, int nh,
+             uint32_t c, int r = 0,
+             uint32_t bc = 0, int bw = 0) {
+        if (nw <= 0 || nh <= 0) return;
+
+        Place(nx, ny, nw, nh);
+
+        if (color != c) {
+            color = c;
+            lv_obj_set_style_bg_color(obj, lv_color_hex(c), 0);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+        }
+
+        if (radius != r) {
+            radius = r;
+            lv_obj_set_style_radius(obj, r, 0);
+        }
+
+        if (border_width != bw) {
+            border_width = bw;
+            lv_obj_set_style_border_width(obj, bw, 0);
+        }
+
+        if (border != bc) {
+            border = bc;
+            lv_obj_set_style_border_color(obj, lv_color_hex(bc), 0);
+        }
+    }
+};
+
+const lv_font_t* ui_font = nullptr;
+
+struct TextNode : Node {
+    std::string text;
+    uint32_t color = 0xFFFFFFFF;
+    int zoom = 256;
+    int spacing = 0;
+
+    void Create(lv_obj_t* parent) {
+        Init(parent, true);
+
+        lv_label_set_long_mode(obj, LV_LABEL_LONG_CLIP);
+        lv_label_set_text(obj, "");
+
+        lv_obj_set_style_text_font(obj, ui_font, 0);
+        lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_letter_space(obj, 0, 0);
+        lv_obj_set_style_text_line_space(obj, 0, 0);
+    }
+
+    void Put(int nx, int ny, int nw, int nh,
+             const char* s, uint32_t c = INK,
+             int scale = 256, int gap = 0) {
+        if (!s) s = "";
+
+        int fh = lv_font_get_line_height(ui_font);
+        int top = nh > fh ? (nh - fh) / 2 : 0;
+        int height = nh - top;
+
+        if (height < 1) height = 1;
+
+        bool moved = Place(nx, ny + top, nw, height);
+
+        if (text != s) {
+            text = s;
+            lv_label_set_text(obj, text.c_str());
+        }
+
+        if (color != c) {
+            color = c;
+            lv_obj_set_style_text_color(obj, lv_color_hex(c), 0);
+        }
+
+        if (spacing != gap) {
+            spacing = gap;
+            lv_obj_set_style_text_letter_space(obj, gap, 0);
+        }
+
+        // 仅菜单选中时短暂放大，结束后恢复原生字体像素。
+        if (zoom != scale || (moved && scale != 256)) {
+            zoom = scale;
+            lv_obj_set_style_transform_pivot_x(obj, nw / 2, 0);
+            lv_obj_set_style_transform_pivot_y(obj, height / 2, 0);
+            lv_obj_set_style_transform_scale_x(obj, scale, 0);
+            lv_obj_set_style_transform_scale_y(obj, scale, 0);
+        }
+    }
+};
+
+struct Graphic : Node {
+    int type = -1;
+    int a = -9999;
+    int b = -9999;
+    int c = -9999;
+    uint32_t color = INK;
+
+    void Create(lv_obj_t* parent);
+
+    void Put(int nx, int ny, int nw, int nh,
+             int id, int pa = -1, int pb = -1,
+             int pc = -1, uint32_t col = INK) {
+        bool changed = Place(nx, ny, nw, nh);
+
+        if (type != id || a != pa || b != pb ||
+            c != pc || color != col) {
+
+            type = id;
+            a = pa;
+            b = pb;
+            c = pc;
+            color = col;
+            changed = true;
+        }
+
+        if (changed) lv_obj_invalidate(obj);
+    }
+
+    void Icon(int nx, int ny, int size,
+              int id, int pa = -1, int pb = -1) {
+        Put(nx, ny, size, size, id, pa, pb);
+    }
+};
+
+uint8_t snake_pixels[SNAKE_MAX]{};
+
+static void DrawMonth(const Pen& p, int year, int month, int today) {
+    int first = Weekday(year, month, 1);
+    int total = DaysInMonth(year, month);
+
+    for (int d = 1; d <= total; ++d) {
+        int index = first + d - 1;
+        int col = index % 7;
+        int row = index / 7;
+
+        int x = p.ox + col * 18;
+        int y = p.oy + row * 18;
+
+        uint32_t color = col == 0 || col == 6 ? PINK : INK;
+
+        if (d == today) {
+            p.RawRect(x + 1, y + 1, 16, 16, BLUE, 6);
+            color = WHITE;
+        }
+
+        if (d >= 10) {
+            SegmentDigit(p, x + 2, y + 3, 6, 12, 2,
+                         static_cast<char>('0' + d / 10), color);
+
+            SegmentDigit(p, x + 10, y + 3, 6, 12, 2,
+                         static_cast<char>('0' + d % 10), color);
+        } else {
+            SegmentDigit(p, x + 6, y + 3, 6, 12, 2,
+                         static_cast<char>('0' + d), color);
+        }
+    }
+}
+
+static void DrawSnakeBoard(const Pen& p) {
+    static const uint32_t colors[] = {
+        0xE7F0F6, 0x197B68, 0x64C5A3, 0xEC6380
+    };
+
+    for (int i = 0; i < SNAKE_MAX; ++i) {
+        int x = p.ox + (i % SNAKE_W) * 11;
+        int y = p.oy + (i / SNAKE_W) * 11;
+
+        int state = snake_pixels[i];
+
+        p.RawRect(x, y, 10, 10, colors[state],
+                  state == 3 ? 5 : 2);
+
+        if (state == 1) {
+            p.RawRect(x + 2, y + 2, 2, 2, WHITE, 1);
+            p.RawRect(x + 6, y + 2, 2, 2, WHITE, 1);
+        }
+    }
+}
+
+static void GraphicEvent(lv_event_t* e) {
+    auto* g = static_cast<Graphic*>(lv_event_get_user_data(e));
+    if (!g || !g->obj) return;
+
+    lv_layer_t* layer = lv_event_get_layer(e);
+    if (!layer) return;
+
+    lv_area_t area{};
+    lv_obj_get_coords(g->obj, &area);
+
+    Pen p{layer, area.x1, area.y1, Smaller(g->w, g->h)};
+
+    switch (g->type) {
+    case GRAPH_DIGIT:
+        SegmentDigit(p, area.x1, area.y1,
+                     g->w, g->h, g->b,
+                     static_cast<char>(g->a), g->color);
+        break;
+
+    case GRAPH_MONTH:
+        DrawMonth(p, g->a, g->b, g->c);
+        break;
+
+    case GRAPH_SNAKE:
+        DrawSnakeBoard(p);
+        break;
+
+    case GRAPH_BREATH: {
+        int radius = g->a;
+        int x = area.x1 + g->w / 2;
+        int y = area.y1 + g->h / 2;
+
+        p.RawRect(x - radius, y - radius,
+                  radius * 2, radius * 2,
+                  g->b == 2 ? 0x95DCCB : SKY, radius);
+
+        int inner = Larger(4, radius - 6);
+
+        p.RawRect(x - inner, y - inner,
+                  inner * 2, inner * 2,
+                  g->b == 2 ? 0xD9F5EB : 0xDAF0FF, inner);
+
+        p.RawRect(x - 5, y - 5, 10, 10, WHITE, 5);
+        break;
+    }
+
+    case GRAPH_CARD_BACK:
+        p.Rect(7, 7, 50, 50, BLUE, 10);
+        p.Rect(12, 12, 40, 40, LIGHT, 8);
+        p.Circle(32, 32, 12, BLUE);
+        p.Circle(32, 32, 7, WHITE);
+        break;
+
+    default:
+        DrawIcon(p, g->type, g->a, g->b);
+        break;
+    }
+}
+
+void Graphic::Create(lv_obj_t* parent) {
+    Init(parent);
+    lv_obj_add_event_cb(obj, GraphicEvent,
+                        LV_EVENT_DRAW_MAIN, this);
+}
+
+struct Interface {
+    lv_obj_t* root = nullptr;
+    lv_obj_t* popup = nullptr;
+
+    Rectangle box[18];
+    Graphic art[20];
+    TextNode text[16];
+
+    Rectangle popup_bg;
+    Graphic popup_icon;
+    TextNode popup_title;
+    TextNode popup_info;
+
+    bool root_visible = false;
+    bool popup_visible = false;
+
+    void Create() {
+        if (root) return;
+
+        ui_font = lv_obj_get_style_text_font(lv_screen_active(), 0);
+        if (!ui_font) ui_font = LV_FONT_DEFAULT;
+
+        root = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(root);
+        lv_obj_set_pos(root, 0, 0);
+        lv_obj_set_size(root, SW, SH);
+        lv_obj_set_style_bg_color(root, lv_color_hex(BG), 0);
+        lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+
+        for (auto& r : box) r.Init(root);
+        for (auto& g : art) g.Create(root);
+        for (auto& t : text) t.Create(root);
+
+        popup = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(popup);
+        lv_obj_set_pos(popup, 4, 29);
+        lv_obj_set_size(popup, 120, 102);
+        lv_obj_set_style_bg_opa(popup, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(popup, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(popup, LV_OBJ_FLAG_HIDDEN);
+
+        popup_bg.Init(popup);
+        popup_icon.Create(popup);
+        popup_title.Create(popup);
+        popup_info.Create(popup);
+    }
+
+    void ShowRoot(bool show) {
+        if (!root || root_visible == show) return;
+
+        root_visible = show;
+
+        if (show) {
+            lv_obj_clear_flag(root, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(root);
+
+            if (popup_visible)
+                lv_obj_move_foreground(popup);
+        } else {
+            lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    void ShowPopup(bool show) {
+        if (!popup || popup_visible == show) return;
+
+        popup_visible = show;
+
+        if (show) {
+            lv_obj_clear_flag(popup, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(popup);
+        } else {
+            lv_obj_add_flag(popup, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    void Finish() {
+        for (auto& r : box) r.Finish();
+        for (auto& g : art) g.Finish();
+        for (auto& t : text) t.Finish();
+    }
+};
+
+Interface ui;
+
+// -----------------------------------------------------------------------------
+// 公用页面组件
+// -----------------------------------------------------------------------------
+
+static void Number(const char* s, int y, int unit,
+                   uint32_t color = INK, int field = -1) {
+    if (!s) return;
+
+    int length = static_cast<int>(std::strlen(s));
+    if (length <= 0) return;
+
+    if (length > 10) length = 10;
+
+    int width = 0;
+
+    for (;;) {
+        width = 0;
+
+        for (int i = 0; i < length; ++i) {
+            width += (s[i] == ':' || s[i] == '.') ? unit : unit * 5;
+            if (i + 1 < length) width += unit;
+        }
+
+        if (width <= 124 || unit <= 1) break;
+        --unit;
+    }
+
+    int x = (SW - width) / 2;
+    int height = unit * 9;
+    int part = 0;
+
+    for (int i = 0; i < length; ++i) {
+        char ch = s[i];
+
+        int w = (ch == ':' || ch == '.') ? unit : unit * 5;
+
+        uint32_t digit_color = color;
+
+        if (field >= 0 && ch != ':')
+            digit_color = field == part ? PINK : MUTED;
+
+        ui.art[10 + i].Put(x, y, w, height,
+                            GRAPH_DIGIT,
+                            static_cast<unsigned char>(ch),
+                            unit, 0, digit_color);
+
+        if (ch == ':') ++part;
+
+        x += w + unit;
+    }
+}
+
+static void Header(int icon, const char* title) {
+    ui.box[0].Put(0, 0, 128, 26, WHITE);
+    ui.box[1].Put(0, 25, 128, 1, LINE);
+
+    ui.art[0].Icon(3, 1, 24, icon);
+    ui.text[0].Put(29, 0, 97, 25, title, INK);
+}
+
+static void Footer(const char* text) {
+    ui.box[16].Put(0, 136, 128, 1, LINE);
+    ui.text[15].Put(0, 137, 128, 23, text, MUTED);
+}
+
+static void Progress(int y, int percent, uint32_t color) {
+    percent = Clamp(percent, 0, 100);
+
+    ui.box[12].Put(6, y, 116, 8, LINE, 4);
+
+    int width = percent * 116 / 100;
+
+    if (width > 0)
+        ui.box[13].Put(6, y, width, 8, color, 4);
+}
+
+static void PageDots(int page, int count, int y) {
+    int spacing = 12;
+    int start = (128 - ((count - 1) * spacing + 7)) / 2;
+
+    for (int i = 0; i < count; ++i) {
+        bool chosen = i == page;
+
+        ui.box[10 + i].Put(start + i * spacing, y, 7, 7,
+                           chosen ? BLUE : BG, 4,
+                           chosen ? BLUE : 0x90A9C1, 1);
+    }
+}
+
+static void FormatTimer(char* out, size_t size, int64_t ms) {
+    int seconds = static_cast<int>((ms + 999) / 1000);
+    if (seconds < 0) seconds = 0;
+
+    snprintf(out, size, "%02d:%02d", seconds / 60, seconds % 60);
+}
+
+static void FormatStopwatch(char* out, size_t size, int64_t ms) {
+    if (ms < 0) ms = 0;
+
+    int seconds = static_cast<int>((ms / 1000) % 360000);
+    int tenth = static_cast<int>((ms / 100) % 10);
+
+    if (seconds < 3600) {
+        snprintf(out, size, "%02d:%02d.%d",
+                 seconds / 60, seconds % 60, tenth);
+    } else {
+        snprintf(out, size, "%02d:%02d:%02d",
+                 seconds / 3600,
+                 (seconds / 60) % 60,
+                 seconds % 60);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 主页菜单
+// -----------------------------------------------------------------------------
+
+static void RenderMenu(int64_t now) {
+    int page = selected / PAGE_SIZE;
+    int elapsed = Clamp(static_cast<int>(now - selection_time), 0, 300);
+
+    for (int row = 0; row < PAGE_SIZE; ++row) {
+        int index = page * PAGE_SIZE + row;
+        if (index >= ITEM_COUNT) continue;
+
+        bool chosen = index == selected;
+        int y = 1 + row * 37;
+
+        int icon_size = 28;
+        int zoom = 256;
+
+        if (chosen) {
+            if (elapsed < 50) {
+                icon_size = 29;
+                zoom = 256;
+            } else if (elapsed < 100) {
+                icon_size = 32;
+                zoom = 270;
+            } else if (elapsed < 150) {
+                icon_size = 35;
+                zoom = 282;
+            } else if (elapsed < 200) {
+                icon_size = 34;
+                zoom = 268;
+            } else {
+                icon_size = 33;
+                zoom = 256;
+            }
+        }
+
+        ui.box[row].Put(1, y, 126, 36,
+                        chosen ? 0xCBE7FF : WHITE,
+                        8,
+                        chosen ? 0x8ABEEA : WHITE,
+                        chosen ? 1 : 0);
+
+        if (chosen)
+            ui.box[4].Put(2, y + 8, 3, 20, BLUE, 2);
+
+        int x = 5 + (35 - icon_size) / 2;
+        int iy = y + (36 - icon_size) / 2;
+
+        ui.art[row].Icon(x, iy, icon_size, index);
+
+        ui.text[row].Put(40, y + 1, 82, 34,
+                         names[index],
+                         chosen ? 0x173E67 : INK,
+                         zoom, chosen ? 1 : 0);
+    }
+
+    PageDots(page, PAGE_COUNT, 151);
+}
+
+// -----------------------------------------------------------------------------
+// 功能页面
+// -----------------------------------------------------------------------------
+
+static void RenderTimer(int64_t now, bool is_tomato) {
+    Timer& timer = is_tomato ? tomato : countdown;
+
+    int64_t left = timer.Left(now);
+
+    int percent = timer.duration > 0
+        ? static_cast<int>(left * 100 / timer.duration)
+        : 0;
+
+    const char* title;
+
+    if (timer.finished) {
+        title = "已完成";
+    } else if (is_tomato) {
+        title = tomato_rest ? "休息时间" : "专注时间";
+    } else {
+        title = "倒计时";
+    }
+
+    Header(is_tomato ? TOMATO : COUNTDOWN, title);
+
+    ui.art[1].Icon(36, 28, 56,
+                   is_tomato ? TOMATO : COUNTDOWN,
+                   is_tomato ? (100 - percent) * 360 / 100 : percent);
+
+    char text[24];
+    FormatTimer(text, sizeof(text), left);
+
+    Number(text, 85, 3, is_tomato ? RED : BLUE);
+
+    Progress(120, percent, is_tomato ? RED : BLUE);
+
+    if (is_tomato) {
+        Footer(timer.finished ? "#下一轮 ↑重置" : "#启停 ↑重置");
+    } else {
+        Footer(timer.running ? "#停止计时" : "↑↓调分 #启停");
+    }
+}
+
+static void RenderClock() {
+    char time_text[32];
+    char date_text[48];
+
+    int seconds = 0;
+
+    if (clock_data.valid) {
+        const struct tm& t = clock_data.value;
+
+        seconds = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+
+        snprintf(time_text, sizeof(time_text), "%02d:%02d:%02d",
+                 t.tm_hour, t.tm_min, t.tm_sec);
+
+        snprintf(date_text, sizeof(date_text), "%d月%d日",
+                 t.tm_mon + 1, t.tm_mday);
+    } else {
+        snprintf(time_text, sizeof(time_text), "--:--:--");
+        snprintf(date_text, sizeof(date_text), "尚未校时");
+    }
+
+    Header(CLOCK_PAGE, "时钟");
+
+    ui.art[1].Icon(26, 27, 76, CLOCK_PAGE, seconds);
+
+    Number(time_text, 105, 3, INK);
+
+    Footer(date_text);
+}
+
+static void RenderWeather(int64_t now) {
+    const WeatherCache& cache = weather_cache[pref.city];
+
+    Header(WEATHER, cities[pref.city].name);
+
+    int phase = static_cast<int>((now / 400) % 6) * 5;
+
+    ui.art[1].Icon(31, 27, 66, WEATHER,
+                   cache.code < 0 ? 2 : cache.code, phase);
+
+    if (cache.temperature == -999) {
+        ui.text[1].Put(0, 98, 128, 28, "天气暂无", MUTED);
+    } else {
+        char text[48];
+
+        snprintf(text, sizeof(text), "%s %d度",
+                 WeatherName(cache.code), cache.temperature);
+
+        ui.text[1].Put(0, 98, 128, 28, text, BLUE);
+    }
+
+    Footer("↑↓城市 #刷新");
+}
+
+static void RenderMetronome(int64_t now) {
+    Header(METRONOME, "节拍器");
+
+    int swing = -14;
+
+    if (metronome_on) {
+        int64_t fraction = ((now - beat_start) * bpm) % 120000;
+
+        double angle = static_cast<double>(fraction) * PI / 60000.0;
+
+        swing = static_cast<int>(std::lround(-18.0 * std::cos(angle)));
+    }
+
+    ui.art[1].Icon(31, 27, 66, METRONOME, swing);
+
+    char text[20];
+    snprintf(text, sizeof(text), "%d", bpm);
+
+    Number(text, 97, 3, metronome_on ? GREEN : INK);
+
+    ui.text[1].Put(91, 100, 36, 23, "拍", MUTED);
+
+    Footer("↑↓调速 #启停");
+}
+
+static void RenderDice(int64_t now) {
+    static const char* const modes[] = {
+        "掷骰子", "抽签", "随机数"
+    };
+
+    Header(DICE, modes[dice_mode]);
+
+    int offset = 0;
+
+    if (dice_rolling) {
+        static const int positions[] = {-3, 1, 3, 0};
+        offset = positions[(now / 75) % 4];
+    }
+
+    int shown = dice_rolling ? dice_display : dice_result;
+
+    ui.art[1].Icon(32 + offset, 28, 64, DICE,
+                   shown > 0 ? (shown - 1) % 6 + 1 : 5);
+
+    char text[24];
+
+    if (shown <= 0)
+        snprintf(text, sizeof(text), "--");
+    else
+        snprintf(text, sizeof(text), "%d", shown);
+
+    Number(text, 99, 3, dice_rolling ? ORANGE : BLUE);
+
+    Footer("↑↓切换 #抽取");
+}
+
+static void RenderMole(int64_t now) {
+    char title[48];
+
+    if (mole_running) {
+        int sec = static_cast<int>((mole_end - now + 999) / 1000);
+        sec = Larger(0, sec);
+
+        snprintf(title, sizeof(title), "%d分 %d秒",
+                 mole_score, sec);
+    } else if (mole_finished) {
+        snprintf(title, sizeof(title), "得分%d", mole_score);
+    } else {
+        snprintf(title, sizeof(title), "打地鼠");
+    }
+
+    Header(MOLE, title);
+
+    for (int i = 0; i < 9; ++i) {
+        int x = 12 + (i % 3) * 35;
+        int y = 28 + (i / 3) * 35;
+
+        bool chosen = i == mole_pos;
+
+        ui.box[2 + i].Put(x, y, 33, 33,
+                          chosen ? LIGHT : WHITE,
+                          7, chosen ? BLUE : LINE,
+                          chosen ? 2 : 1);
+
+        int lift = 0;
+
+        if (mole_running && i == mole_target) {
+            int entered = static_cast<int>(now - mole_since);
+            int remaining = static_cast<int>(mole_next - now);
+
+            lift = Clamp(entered * 24 / 200, 0, 24);
+
+            if (remaining < 150)
+                lift = Smaller(lift, Clamp(remaining * 24 / 150, 0, 24));
+        } else if (!mole_running && i == 4) {
+            lift = 24;
+        }
+
+        ui.art[1 + i].Icon(x + 2, y + 2, 29, MOLE, lift);
+    }
+
+    Footer(mole_running ? "↑↓选择 #打" : "#开始游戏");
+}
+
+static void RenderWater(int64_t now) {
+    Header(WATER, pref.water ? "提醒已开" : "提醒已关");
+
+    int wave = static_cast<int>((now / 120) % 12);
+    if (wave > 6) wave = 12 - wave;
+
+    int level = pref.water ? 65 + wave * 2 : 20;
+
+    ui.art[1].Icon(30, 27, 68, WATER, level);
+
+    char text[48];
+
+    if (pref.water) {
+        int64_t left = water_due - now;
+        if (left < 0) left = 0;
+
+        snprintf(text, sizeof(text), "还有%d分钟",
+                 static_cast<int>((left + 59999) / 60000));
+    } else {
+        snprintf(text, sizeof(text), "间隔45分钟");
+    }
+
+    ui.text[1].Put(0, 101, 128, 25, text, BLUE);
+
+    Footer("↓开关 #已喝");
+}
+
+static void RenderStopwatch(int64_t now) {
+    Header(STOPWATCH, "秒表");
+
+    int64_t elapsed = stopwatch.Value(now);
+    int degree = static_cast<int>((elapsed % 60000) * 360 / 60000);
+
+    ui.art[1].Icon(38, 27, 52, STOPWATCH, degree);
+
+    char time_text[32];
+    FormatStopwatch(time_text, sizeof(time_text), elapsed);
+
+    Number(time_text, 81, 3, stopwatch.running ? GREEN : INK);
+
+    char lap_text[48];
+
+    if (stopwatch.lap_count > 0) {
+        int seconds = static_cast<int>((stopwatch.lap / 1000) % 6000);
+
+        snprintf(lap_text, sizeof(lap_text),
+                 "圈%02d:%02d.%d",
+                 seconds / 60, seconds % 60,
+                 static_cast<int>((stopwatch.lap / 100) % 10));
+    } else {
+        snprintf(lap_text, sizeof(lap_text), "#启停");
+    }
+
+    ui.text[1].Put(0, 110, 128, 24, lap_text, MUTED);
+
+    Footer("↑清零 ↓记圈");
+}
+
+static void RenderBreath(int64_t now) {
+    Header(BREATH, "呼吸放松");
+
+    int t = static_cast<int>((now - breath_start) % 14000);
+    int radius = 15;
+    int seconds = 0;
+    int phase = 0;
+    const char* name = "";
+
+    if (t < 4000) {
+        phase = 0;
+        name = "吸气";
+        radius = 15 + t * 25 / 4000;
+        seconds = (4000 - t + 999) / 1000;
+    } else if (t < 6000) {
+        phase = 1;
+        name = "屏息";
+        radius = 40;
+        seconds = (6000 - t + 999) / 1000;
+    } else if (t < 12000) {
+        phase = 2;
+        name = "呼气";
+        radius = 40 - (t - 6000) * 25 / 6000;
+        seconds = (12000 - t + 999) / 1000;
+    } else {
+        phase = 3;
+        name = "放松";
+        radius = 15;
+        seconds = (14000 - t + 999) / 1000;
+    }
+
+    ui.art[1].Put(22, 28, 84, 84, GRAPH_BREATH, radius, phase);
+
+    char text[40];
+    snprintf(text, sizeof(text), "%s %d秒", name, seconds);
+
+    ui.text[1].Put(0, 112, 128, 23, text, INK);
+
+    Footer("#重新开始");
+}
+
+static void RenderMemory() {
+    static const int symbols[] = {
+        HONEY, TOMATO, BREATH, DICE
+    };
+
+    char title[48];
+
+    if (memory.pairs == 4)
+        snprintf(title, sizeof(title), "配对成功");
+    else
+        snprintf(title, sizeof(title), "配对%d组", memory.pairs);
+
+    Header(MEMORY, title);
+
+    for (int i = 0; i < 8; ++i) {
+        int x = 3 + (i % 4) * 31;
+        int y = 31 + (i / 4) * 50;
+
+        int progress = memory.flip[i];
+        int width = 27;
+
+        if (progress == 1 || progress == 3)
+            width = 15;
+        else if (progress == 2)
+            width = 5;
+
+        bool chosen = i == memory.cursor;
+        bool front = progress >= 3;
+
+        uint32_t background =
+            memory.matched[i] ? MINT :
+            front ? WHITE : LIGHT;
+
+        int bx = x + (27 - width) / 2;
+
+        ui.box[2 + i].Put(bx, y, width, 45,
+                          background, 6,
+                          chosen ? PINK :
+                          memory.matched[i] ? GREEN : BLUE,
+                          chosen ? 2 : 1);
+
+        if (width >= 13) {
+            int size = Smaller(23, width - 2);
+            int ax = x + (27 - size) / 2;
+            int ay = y + (45 - size) / 2;
+
+            ui.art[1 + i].Icon(
+                ax, ay, size,
+                front ? symbols[memory.cards[i]] : GRAPH_CARD_BACK);
+        }
+    }
+
+    Footer(memory.pairs == 4 ? "#再来一次" : "↑↓选牌 #翻");
+}
+
+static void UpdateSnakePixels(Graphic& g) {
+    uint8_t state[SNAKE_MAX]{};
+
+    if (snake.food >= 0 && snake.food < SNAKE_MAX)
+        state[snake.food] = 3;
+
+    for (int i = 0; i < snake.length; ++i)
+        state[snake.body[i]] = i == 0 ? 1 : 2;
+
+    lv_area_t bounds{};
+    lv_obj_get_coords(g.obj, &bounds);
+
+    for (int i = 0; i < SNAKE_MAX; ++i) {
+        if (snake_pixels[i] == state[i]) continue;
+
+        snake_pixels[i] = state[i];
+
+        lv_area_t a{};
+        a.x1 = bounds.x1 + (i % SNAKE_W) * 11;
+        a.y1 = bounds.y1 + (i / SNAKE_W) * 11;
+        a.x2 = a.x1 + 9;
+        a.y2 = a.y1 + 9;
+
+        lv_obj_invalidate_area(g.obj, &a);
+    }
+}
+
+static void RenderSnake() {
+    char title[48];
+
+    if (snake.won)
+        snprintf(title, sizeof(title), "挑战成功");
+    else if (snake.over)
+        snprintf(title, sizeof(title), "结束%d分", snake.length - 3);
+    else
+        snprintf(title, sizeof(title), "得分%d", snake.length - 3);
+
+    Header(SNAKE, title);
+
+    ui.box[2].Put(6, 28, 116, 105, WHITE, 5, LINE, 1);
+
+    bool new_board =
+        ui.art[1].type != GRAPH_SNAKE || !ui.art[1].shown;
+
+    ui.art[1].Put(9, 31, 110, 99, GRAPH_SNAKE);
+
+    UpdateSnakePixels(ui.art[1]);
+
+    if (new_board)
+        lv_obj_invalidate(ui.art[1].obj);
+
+    Footer(snake.over ? "#重新开始" :
+           snake.running ? "↑↓转向 #停" : "#开始游戏");
+}
+
+static void RenderWood(int64_t now) {
+    Header(MOKUGYO, "敲木鱼");
+
+    int elapsed = static_cast<int>(now - wood_hit);
+    int hit = 0;
+
+    if (elapsed >= 0 && elapsed < 100)
+        hit = elapsed * 12 / 100;
+    else if (elapsed >= 100 && elapsed < 250)
+        hit = (250 - elapsed) * 12 / 150;
+
+    ui.art[1].Icon(27, 27, 74, MOKUGYO, hit);
+
+    char text[32];
+    snprintf(text, sizeof(text), "%d", wood_count);
+
+    Number(text, 103, 3, hit > 0 ? ORANGE : BROWN);
+
+    Footer("#敲击 ↑清零");
+}
+
+static void RenderAlarm() {
+    Header(ALARM, pref.alarm ? "闹钟已开" : "闹钟已关");
+
+    int seconds = pref.alarm_hour * 3600 + pref.alarm_minute * 60;
+
+    ui.art[1].Icon(37, 27, 54, ALARM, seconds);
+
+    char text[24];
+
+    snprintf(text, sizeof(text), "%02d:%02d",
+             pref.alarm_hour, pref.alarm_minute);
+
+    Number(text, 82, 4, INK, alarm_field);
+
+    ui.box[4].Put(alarm_field == 0 ? 14 : 70,
+                  122, 44, 4, PINK, 2);
+
+    Footer("↑↓调整 #切换");
+}
+
+static void RenderCalendar() {
+    int year = calendar_month / 12;
+    int month = calendar_month % 12 + 1;
+
+    char text[32];
+    snprintf(text, sizeof(text), "%04d-%02d", year, month);
+
+    Header(CALENDAR, text);
+
+    static const char* const week[] = {
+        "日", "一", "二", "三", "四", "五", "六"
+    };
+
+    for (int i = 0; i < 7; ++i) {
+        ui.text[1 + i].Put(1 + i * 18, 26, 18, 22,
+                           week[i],
+                           i == 0 || i == 6 ? PINK : MUTED);
+    }
+
+    int today = 0;
+
+    if (clock_data.valid &&
+        year == clock_data.value.tm_year + 1900 &&
+        month == clock_data.value.tm_mon + 1)
+        today = clock_data.value.tm_mday;
+
+    ui.art[1].Put(1, 49, 126, 108,
+                  GRAPH_MONTH, year, month, today);
+}
+
+static void RenderCounter(int64_t now) {
+    Header(COUNTER, "计数器");
+
+    int64_t elapsed = now - counter_changed;
+    int size = elapsed >= 0 && elapsed < 150 ? 62 : 56;
+
+    ui.art[1].Icon((128 - size) / 2,
+                   28 + (62 - size) / 2,
+                   size, COUNTER);
+
+    char text[32];
+    snprintf(text, sizeof(text), "%d", pref.counter);
+
+    Number(text, 94, pref.counter < 10000 ? 4 : 3,
+           elapsed < 200 ? GREEN : BLUE);
+
+    Footer("↑↓加减 #清零");
+}
+
+// -----------------------------------------------------------------------------
+// 设置
+// -----------------------------------------------------------------------------
+
+static void RenderSettings(int64_t now) {
+    int page = setting_selected / PAGE_SIZE;
+
+    int angle = static_cast<int>((now / 180) % 9) * 5;
+
+    ui.box[0].Put(0, 0, 128, 35, WHITE);
+    ui.art[0].Icon(3, 1, 32, SETTINGS_PAGE, angle);
+
+    const char* title = "设置";
+
+    if (setting_selected == SET_VOLUME ||
+        setting_selected == SET_WAKE)
+        title = "仅本地保存";
+
+    if (setting_selected == SET_WIFI)
+        title = "状态未接入";
+
+    if (setting_selected == SET_MUSIC &&
+        now < music_message_until)
+        title = music_failed ? "播放失败" : "本地歌";
+
+    ui.text[0].Put(34, 2, 93, 31, title, INK);
+
+    for (int row = 0; row < 4; ++row) {
+        int index = page * 4 + row;
+        int y = 36 + row * 28;
+
+        bool chosen = index == setting_selected;
+
+        uint32_t background =
+            chosen ? (setting_edit ? ROSE : LIGHT) : WHITE;
+
+        ui.box[1 + row].Put(2, y, 124, 26,
+                            background, 6,
+                            chosen ? (setting_edit ? PINK : BLUE) : WHITE,
+                            chosen ? 1 : 0);
+
+        ui.text[1 + row].Put(3, y, 69, 26,
+                             setting_names[index],
+                             chosen ? INK : MUTED);
+
+        char value[32];
+
+        switch (index) {
+        case SET_VOLUME:
+            snprintf(value, sizeof(value), "%d", pref.volume);
+            break;
+
+        case SET_WATER:
+            snprintf(value, sizeof(value), "%s", pref.water ? "开" : "关");
+            break;
+
+        case SET_ALARM:
+            snprintf(value, sizeof(value), "%s", pref.alarm ? "开" : "关");
+            break;
+
+        case SET_MUSIC:
+            snprintf(value, sizeof(value), "%s",
+                     local_song_playing ? "停止" : "播放");
+            break;
+
+        case SET_WIFI:
+            // 未提供网络状态读取及开关接口。
+            snprintf(value, sizeof(value), "未知");
+            break;
+
+        case SET_WAKE:
+            // 仅保存偏好，不下发语音硬件。
+            snprintf(value, sizeof(value), "%s", pref.wake ? "开" : "关");
+            break;
+
+        case SET_ABOUT:
+            snprintf(value, sizeof(value), "查看");
+            break;
+
+        case SET_REBOOT:
+            snprintf(value, sizeof(value), "确认");
+            break;
+
+        default:
+            value[0] = '\0';
+            break;
+        }
+
+        uint32_t color = chosen ? BLUE : MUTED;
+
+        if (index == SET_REBOOT) color = RED;
+        if (index == SET_VOLUME && setting_edit) color = PINK;
+
+        ui.text[5 + row].Put(72, y, 52, 26, value, color);
+    }
+
+    PageDots(page, 2, 151);
+
+    // 未提供背光控制接口，不创建亮度调节项。
+}
+
+static void RenderAbout() {
+    Header(SETTINGS_PAGE, "关于");
+
+    ui.art[1].Icon(39, 29, 50, SETTINGS_PAGE);
+
+    ui.text[1].Put(0, 81, 128, 24, "版本 v18", BLUE);
+    ui.text[2].Put(0, 106, 128, 24, "128x160", INK);
+
+    Footer("ESP32-S3");
+}
+
+static void RenderReboot() {
+    Header(SETTINGS_PAGE, "重启设备");
+
+    ui.art[1].Icon(35, 30, 58, SETTINGS_PAGE);
+
+    ui.text[1].Put(0, 94, 128, 28, "确认重启吗", RED);
+
+    Footer("#确认重启");
+}
+
+static void RenderPage(int64_t now) {
+    switch (current) {
+    case MENU:
+        RenderMenu(now);
+        break;
+
+    case TOMATO:
+        RenderTimer(now, true);
+        break;
+
+    case CLOCK_PAGE:
+        RenderClock();
+        break;
+
+    case WEATHER:
+        RenderWeather(now);
+        break;
+
+    case METRONOME:
+        RenderMetronome(now);
+        break;
+
+    case DICE:
+        RenderDice(now);
+        break;
+
+    case MOLE:
+        RenderMole(now);
+        break;
+
+    case WATER:
+        RenderWater(now);
+        break;
+
+    case STOPWATCH:
+        RenderStopwatch(now);
+        break;
+
+    case COUNTDOWN:
+        RenderTimer(now, false);
+        break;
+
+    case BREATH:
+        RenderBreath(now);
+        break;
+
+    case MEMORY:
+        RenderMemory();
+        break;
+
+    case SNAKE:
+        RenderSnake();
+        break;
+
+    case MOKUGYO:
+        RenderWood(now);
+        break;
+
+    case ALARM:
+        RenderAlarm();
+        break;
+
+    case CALENDAR:
+        RenderCalendar();
+        break;
+
+    case COUNTER:
+        RenderCounter(now);
+        break;
+
+    case SETTINGS_PAGE:
+        RenderSettings(now);
+        break;
+
+    case ABOUT_PAGE:
+        RenderAbout();
+        break;
+
+    case REBOOT_PAGE:
+        RenderReboot();
+        break;
+
+    default:
+        break;
+    }
+
+    ui.Finish();
+}
+
+static void RenderNotice(int64_t now) {
+    if (notice == NOTICE_NONE) {
+        ui.ShowPopup(false);
+        return;
+    }
+
+    ui.ShowPopup(true);
+
+    int icon = ALARM;
+    const char* title = "";
+    const char* help = "#知道了";
+
+    switch (notice) {
+    case NOTICE_WATER:
+        icon = WATER;
+        title = "该喝水了";
+        help = "#已喝 ↑延后";
+        break;
+
+    case NOTICE_ALARM:
+        icon = ALARM;
+        title = "闹钟响了";
+        help = "#关闭";
+        break;
+
+    case NOTICE_TOMATO:
+        icon = TOMATO;
+        title = tomato_rest ? "休息结束" : "专注完成";
+        break;
+
+    case NOTICE_COUNTDOWN:
+        icon = COUNTDOWN;
+        title = "时间到了";
+        break;
+
+    default:
+        break;
+    }
+
+    ui.popup_bg.Put(0, 0, 120, 102,
+                    WHITE, 12, BLUE, 2);
+
+    int dx = 0;
+
+    if (notice == NOTICE_ALARM)
+        dx = (now / 200) % 2 ? 2 : -2;
+
+    ui.popup_icon.Icon(39 + dx, 5, 42, icon);
+
+    ui.popup_title.Put(2, 49, 116, 24, title, INK);
+    ui.popup_info.Put(2, 74, 116, 23, help, BLUE);
+
+    ui.popup_bg.Finish();
+    ui.popup_icon.Finish();
+    ui.popup_title.Finish();
+    ui.popup_info.Finish();
+}
+
+static bool SyncUI(int64_t now) {
+    bool show = inside && !leaving;
+    bool popup = notice != NOTICE_NONE;
+
+    if (!show && !popup &&
+        !ui.root_visible && !ui.popup_visible)
+        return true;
+
+    if (!display) return false;
+
+    DisplayLockGuard lock(display);
+    if (!lock) return false;
+
+    if (!ui.root) ui.Create();
+
+    ui.ShowRoot(show);
+
+    if (show) RenderPage(now);
+
+    RenderNotice(now);
+
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// 页面切换
+// -----------------------------------------------------------------------------
+
+static void ResetKeys() {
+    primary_request.store(false);
+    star_request.store(false);
+
+    for (int i = 0; i < 2; ++i) {
+        held[i].store(false);
+        pressed[i].store(false);
+        repeat_at[i] = 0;
+    }
+}
+
+static void EnterMenu(int64_t now) {
+    if (inside || IsGameActive()) return;
+
+    ResetKeys();
+
+    if (notice == NOTICE_WATER)
+        AckWater(false, now);
+
+    if (IsLocalSongPlaying() && !local_song_started)
+        StopLocalSong();
+
+    Application::GetInstance().HajimiSetGameMode(true);
+
+    inside = true;
+    active.store(true);
+
+    current = MENU;
+    selected = 0;
+    selection_time = now;
+    setting_edit = false;
+    leaving = false;
+    launch_game = false;
+
+#if HAJIMI_APPS_ANIMATOR
+    animator.Reset();
+#endif
+}
+
+static void FinishExit() {
+    bool game = launch_game;
+
+    launch_game = false;
+    leaving = false;
+    inside = false;
+    metronome_on = false;
+    mole_running = false;
+    snake.running = false;
+    dice_rolling = false;
+    setting_edit = false;
+
+    ResetKeys();
+
+    active.store(false);
+    open_request.store(false);
+
+    Application::GetInstance().HajimiSetGameMode(false);
+
+    if (display) {
+        display->SetStatus("");
+        display->SetChatMessage("system", "");
+    }
+
+    clear_home = false;
+
+#if HAJIMI_APPS_ANIMATOR
+    animator.Reset();
+
+    if (!game && display)
+        animator.Tick(display, "neutral", Now());
+#else
+    if (!game && display)
+        display->SetEmotion("neutral");
+#endif
+
+    if (game && !IsGameActive()) {
+        if (IsLocalSongPlaying()) {
+            StopLocalSong();
+            local_song_started = false;
+        }
+
+        ToggleGame();
+        clear_home = true;
+    }
 }
 
 static void StartApp(int index, int64_t now) {
     if (index < 0 || index >= ITEM_COUNT) return;
 
-    if (index == 0) {
-        want_game = true;
-        want_exit = true;
+    if (index == HONEY) {
+        launch_game = true;
+        leaving = true;
         return;
     }
 
-    SetScreen(static_cast<App>(index));
+    current = static_cast<App>(index);
+    selection_time = now;
 
     switch (current) {
-    case TOMATO:
-        ResetTomato();
-        break;
-
-    case CLOCK:
+    case WEATHER:
+        weather_request_at = now + 200;
         break;
 
     case METRONOME:
-        next_beat = now;
+        metronome_on = false;
+        beat_number = -1;
         break;
 
     case DICE:
-        dice = 0;
-        dice_mode = 0;
+        dice_result = 0;
+        dice_display = 1;
+        dice_rolling = false;
         break;
 
     case MOLE:
-        mole_score = 0;
-        mole_pos = 4;
-        mole_target = 0;
+        mole_running = false;
         mole_finished = false;
-        break;
-
-    case WATER:
-        break;
-
-    case STOPWATCH:
-        stopwatch_elapsed = 0;
-        timer_start = now;
-        break;
-
-    case COUNTDOWN:
-        ResetCountdown();
+        mole_pos = 4;
+        mole_target = 4;
+        mole_score = 0;
         break;
 
     case BREATH:
@@ -1453,8 +3476,17 @@ static void StartApp(int index, int64_t now) {
         ResetSnake();
         break;
 
-    case MOKUGYO:
-        wood_flash_end = 0;
+    case ALARM:
+        alarm_field = 0;
+        break;
+
+    case CALENDAR:
+        CalendarToday();
+        break;
+
+    case SETTINGS_PAGE:
+        setting_selected = 0;
+        setting_edit = false;
         break;
 
     default:
@@ -1462,10 +3494,80 @@ static void StartApp(int index, int64_t now) {
     }
 }
 
-static void AckWater(bool drank, int64_t now) {
-    water_pending.store(false);
-    water_notified = false;
-    water_due = now + (drank ? WATER_MS : SNOOZE_MS);
+static void BackAction(int64_t now) {
+    if (current == MENU) {
+        leaving = true;
+        return;
+    }
+
+    if (current == ABOUT_PAGE || current == REBOOT_PAGE) {
+        current = SETTINGS_PAGE;
+        setting_edit = false;
+        return;
+    }
+
+    if (current == SETTINGS_PAGE && setting_edit) {
+        setting_edit = false;
+        return;
+    }
+
+    if (current == METRONOME) metronome_on = false;
+    if (current == DICE) dice_rolling = false;
+    if (current == MOLE) mole_running = false;
+    if (current == SNAKE) snake.running = false;
+
+    current = MENU;
+    selection_time = now;
+    setting_edit = false;
+}
+
+// -----------------------------------------------------------------------------
+// 按键处理
+// -----------------------------------------------------------------------------
+
+static void SettingsPrimary(int64_t now) {
+    switch (setting_selected) {
+    case SET_VOLUME:
+        setting_edit = !setting_edit;
+        break;
+
+    case SET_WATER:
+        SetWater(!pref.water, now);
+        break;
+
+    case SET_ALARM:
+        pref.alarm = !pref.alarm;
+        dirty |= DIRTY_ALARM;
+        alarm_edit_until = now + 1500;
+        break;
+
+    case SET_MUSIC:
+        if (IsLocalSongPlaying())
+            music_stop_request = true;
+        else
+            music_request = true;
+        break;
+
+    case SET_WIFI:
+        // 无网络控制接口。
+        break;
+
+    case SET_WAKE:
+        pref.wake = !pref.wake;
+        dirty |= DIRTY_WAKE;
+        break;
+
+    case SET_ABOUT:
+        current = ABOUT_PAGE;
+        break;
+
+    case SET_REBOOT:
+        current = REBOOT_PAGE;
+        break;
+
+    default:
+        break;
+    }
 }
 
 static void PrimaryAction(int64_t now) {
@@ -1475,35 +3577,39 @@ static void PrimaryAction(int64_t now) {
         break;
 
     case TOMATO:
-    case COUNTDOWN:
-        ToggleTimer(now);
+        if (tomato.finished) {
+            tomato_rest = !tomato_rest;
+            tomato.Reset((tomato_rest ? 5 : 25) * MINUTE);
+        }
+
+        tomato.Toggle(now);
         break;
 
-    case CLOCK:
-        weather_next = 0;
+    case WEATHER:
+        weather_cache[pref.city].next = 0;
+        weather_request_at = now;
         break;
 
     case METRONOME:
-        running = !running;
-        next_beat = now;
+        metronome_on = !metronome_on;
+        beat_start = now;
+        beat_number = -1;
         break;
 
     case DICE:
-        dice = 1 + static_cast<int>(
-            esp_random() % (dice_mode == 0 ? 6 : 100));
-        want_sound = true;
+        StartDice(now);
         break;
 
     case MOLE:
-        if (!running) {
-            mole_score = 0;
+        if (!mole_running) {
+            mole_running = true;
             mole_finished = false;
-            running = true;
+            mole_score = 0;
             mole_end = now + 30000;
             NewMole(now);
-        } else if (mole_target == mole_pos) {
+        } else if (mole_pos == mole_target) {
             ++mole_score;
-            want_sound = true;
+            sound_request = true;
             NewMole(now);
         } else if (mole_score > 0) {
             --mole_score;
@@ -1515,13 +3621,11 @@ static void PrimaryAction(int64_t now) {
         break;
 
     case STOPWATCH:
-        if (running) {
-            stopwatch_elapsed += now - timer_start;
-            running = false;
-        } else {
-            timer_start = now;
-            running = true;
-        }
+        stopwatch.Toggle(now);
+        break;
+
+    case COUNTDOWN:
+        countdown.Toggle(now);
         break;
 
     case BREATH:
@@ -1533,117 +3637,216 @@ static void PrimaryAction(int64_t now) {
         break;
 
     case SNAKE:
-        if (snake_over) ResetSnake();
-        running = !running;
-        snake_next = now + 350;
+        if (snake.over) ResetSnake();
+
+        snake.running = !snake.running;
+        snake.turn = 0;
+        snake.next = now + 330;
         break;
 
     case MOKUGYO:
         if (wood_count < 999999) ++wood_count;
-        wood_flash_end = now + 150;
-        want_sound = true;
+        wood_hit = now;
+        sound_request = true;
+        break;
+
+    case ALARM:
+        alarm_field = 1 - alarm_field;
+        break;
+
+    case CALENDAR:
+        CalendarToday();
+        break;
+
+    case COUNTER:
+        pref.counter = 0;
+        dirty |= DIRTY_COUNTER;
+        counter_changed = now;
+        break;
+
+    case SETTINGS_PAGE:
+        SettingsPrimary(now);
+        break;
+
+    case ABOUT_PAGE:
+        current = SETTINGS_PAGE;
+        break;
+
+    case REBOOT_PAGE:
+        restart_request = true;
+        break;
+
+    default:
         break;
     }
 }
 
-static void MoveAction(bool up, int64_t now, bool repeat) {
-    int step = up ? -1 : 1;
+static void MoveAction(bool up, bool repeating, int64_t now) {
+    int menu_step = up ? -1 : 1;
+    int value_step = up ? 1 : -1;
 
     switch (current) {
     case MENU:
-        selected = (selected + step + ITEM_COUNT) % ITEM_COUNT;
+        selected = Wrap(selected + menu_step, ITEM_COUNT);
+        selection_time = now;
         break;
 
     case TOMATO:
-        if (up && !repeat) ResetTomato();
+        if (repeating) break;
+
+        if (up) {
+            tomato_rest = false;
+            tomato.Reset(25 * MINUTE);
+        } else {
+            tomato_rest = true;
+            tomato.Reset(5 * MINUTE);
+        }
         break;
 
-    case CLOCK:
+    case WEATHER:
+        pref.city = Wrap(pref.city + menu_step, CITY_COUNT);
+        dirty |= DIRTY_CITY;
+        weather_request_at = now + 450;
         break;
 
-    case METRONOME:
-        bpm = Limit(bpm + (up ? 1 : -1), 40, 200);
-        if (running) next_beat = now + 60000 / bpm;
+    case METRONOME: {
+        int old_bpm = bpm;
+        bpm = Clamp(bpm + value_step, 40, 200);
+
+        if (metronome_on && bpm != old_bpm) {
+            int64_t elapsed = now - beat_start;
+            beat_start = now - elapsed * old_bpm / bpm;
+        }
         break;
+    }
 
     case DICE:
-        if (!repeat) {
-            dice_mode = 1 - dice_mode;
-            dice = 0;
+        if (!dice_rolling && !repeating) {
+            dice_mode = Wrap(dice_mode + menu_step, 3);
+            dice_result = 0;
         }
         break;
 
     case MOLE:
-        mole_pos = (mole_pos + step + 9) % 9;
+        mole_pos = Wrap(mole_pos + menu_step, 9);
         break;
 
     case WATER:
-        if (repeat) break;
+        if (repeating) break;
 
         if (up) {
-            if (water_enabled) AckWater(false, now);
+            if (pref.water) AckWater(false, now);
         } else {
-            water_enabled = !water_enabled;
-            save_water = true;
-            AckWater(true, now);
+            SetWater(!pref.water, now);
         }
         break;
 
     case STOPWATCH:
-        if (up && !repeat) {
-            stopwatch_elapsed = 0;
-            timer_start = now;
-            running = false;
-        }
+        if (repeating) break;
+
+        if (up)
+            stopwatch.Reset();
+        else
+            stopwatch.Lap(now);
         break;
 
     case COUNTDOWN:
-        if (!running) {
-            countdown_minutes = Limit(
-                countdown_minutes + (up ? 1 : -1), 1, 99);
-            ResetCountdown();
+        if (!countdown.running) {
+            countdown_minutes =
+                Clamp(countdown_minutes + value_step, 1, 99);
+
+            countdown.Reset(countdown_minutes * MINUTE);
         }
         break;
 
-    case BREATH:
-        break;
-
     case MEMORY:
-        if (!memory_hide_at)
-            memory_pos = (memory_pos + step + 8) % 8;
+        if (!memory.hide_at)
+            memory.cursor = Wrap(memory.cursor + menu_step, 8);
         break;
 
     case SNAKE:
-        if (running && !snake_over && snake_turn == 0 && !repeat)
-            snake_turn = up ? -1 : 1;
+        if (!repeating && snake.running &&
+            !snake.over && snake.turn == 0) {
+            snake.turn = up ? -1 : 1;
+        }
         break;
 
     case MOKUGYO:
-        if (up && !repeat) wood_count = 0;
+        if (up && !repeating) wood_count = 0;
+        break;
+
+    case ALARM:
+        if (alarm_field == 0)
+            pref.alarm_hour = Wrap(pref.alarm_hour + value_step, 24);
+        else
+            pref.alarm_minute = Wrap(pref.alarm_minute + value_step, 60);
+
+        dirty |= DIRTY_TIME;
+        alarm_edit_until = now + 2000;
+        break;
+
+    case CALENDAR:
+        calendar_month = Clamp(calendar_month + menu_step,
+                               2000 * 12, 2099 * 12 + 11);
+        break;
+
+    case COUNTER: {
+        int old = pref.counter;
+        pref.counter = Clamp(pref.counter + value_step, 0, 999999);
+
+        if (old != pref.counter) {
+            dirty |= DIRTY_COUNTER;
+            counter_changed = now;
+        }
         break;
     }
-}
 
-static void ResetKeys() {
-    key_primary.store(false);
-    key_star.store(false);
+    case SETTINGS_PAGE:
+        if (setting_edit && setting_selected == SET_VOLUME) {
+            int old = pref.volume;
+            pref.volume = Clamp(pref.volume + value_step, 0, 100);
 
-    for (int i = 0; i < 2; ++i) {
-        held[i].store(false);
-        pressed[i].store(false);
-        repeat_at[i] = 0;
+            if (old != pref.volume)
+                dirty |= DIRTY_VOLUME;
+        } else {
+            setting_selected =
+                Wrap(setting_selected + menu_step, SETTING_COUNT);
+        }
+        break;
+
+    default:
+        break;
     }
 }
 
 static void HandleInput(int64_t now) {
-    if (key_star.exchange(false)) {
-        ResetKeys();
+    if (notice != NOTICE_NONE) {
+        bool primary = primary_request.exchange(false);
+        bool star = star_request.exchange(false);
+        bool up = pressed[0].exchange(false);
 
-        if (current == MENU) {
-            want_exit = true;
-        } else {
-            SetScreen(MENU);
+        pressed[1].store(false);
+
+        if (notice == NOTICE_WATER) {
+            if (primary)
+                AckWater(true, now);
+            else if (up || star)
+                AckWater(false, now);
+        } else if (primary || star) {
+            DismissNotice();
         }
+
+        for (int i = 0; i < 2; ++i)
+            repeat_at[i] = 0;
+
+        return;
+    }
+
+    if (!inside || leaving) return;
+
+    if (star_request.exchange(false)) {
+        ResetKeys();
+        BackAction(now);
         return;
     }
 
@@ -1652,203 +3855,188 @@ static void HandleInput(int64_t now) {
         bool down = held[i].load();
 
         if (first) {
-            MoveAction(i == 0, now, false);
+            MoveAction(i == 0, false, now);
             repeat_at[i] = now + HOLD_MS;
-        } else if (down && repeat_at[i] > 0 && now >= repeat_at[i]) {
-            MoveAction(i == 0, now, true);
+        } else if (down && repeat_at[i] > 0 &&
+                   now >= repeat_at[i]) {
+
+            MoveAction(i == 0, true, now);
             repeat_at[i] = now + REPEAT_MS;
         }
 
         if (!down) repeat_at[i] = 0;
     }
 
-    if (key_primary.exchange(false)) {
+    if (primary_request.exchange(false)) {
         PrimaryAction(now);
+
+        for (int i = 0; i < 2; ++i)
+            repeat_at[i] = 0;
     }
 }
 
-static void DeleteUI() {
-    if (root) {
-        lv_obj_delete(root);
-        root = nullptr;
+// -----------------------------------------------------------------------------
+// 音频及外部操作
+// -----------------------------------------------------------------------------
+
+static void HandleExternal(int64_t now) {
+    if (music_stop_request) {
+        music_stop_request = false;
+
+        StopLocalSong();
+
+        local_song_started = false;
+        local_song_playing = false;
+        music_failed = false;
+        music_message_until = now + 1000;
     }
 
-    title_label = nullptr;
-    footer_label = nullptr;
-    body_label = nullptr;
-    value_label = nullptr;
-    info_label = nullptr;
-    action_label = nullptr;
-    avatar = nullptr;
-    snake_board = nullptr;
-    breath_circle = nullptr;
-    breath_inner = nullptr;
+    if (music_request) {
+        music_request = false;
 
-    ClearCache();
-}
+        std::string result;
+        PlayLocalSong(&result);
 
-static void FinishExit() {
-    bool launch_game = want_game;
-    want_game = false;
-    want_exit = false;
-    want_sound = false;
-    running = false;
+        local_song_playing = IsLocalSongPlaying();
+        local_song_started = local_song_playing;
 
-    ResetKeys();
-
-    active.store(false);
-    request_open.store(false);
-
-    Application::GetInstance().HajimiSetGameMode(false);
-
-    if (display && !launch_game) {
-        display->SetStatus("待机");
-        display->SetChatMessage("system", "");
-        display->SetEmotion("neutral");
-        OnServerEmotion("neutral");  // v17 fix: restore like v15
+        music_failed = !local_song_playing;
+        music_message_until = now + 1800;
     }
 
-    if (launch_game && !IsGameActive())
-        ToggleGame();
+    if (sound_request) {
+        sound_request = false;
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+    }
+
+    if (restart_request) {
+        restart_request = false;
+
+        SaveSettings();
+
+        if (IsLocalSongPlaying())
+            StopLocalSong();
+
+        esp_restart();
+    }
 }
 
-static void WaterTick(int64_t now) {
-    int ack = water_ack.exchange(0);
-
-    if (ack != 0)
-        AckWater(ack == 1, now);
-
-    if (!water_enabled) return;
-
-    if (water_pending.load() && water_notified)
-        return;
-
-    if (now < water_due) return;
-    if (active.load() || request_open.load()) return;
-    if (IsGameActive() || IsLocalSongPlaying()) return;
-
-    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle)
-        return;
-
-    Display* d = Board::GetInstance().GetDisplay();
-    if (!d) return;
-
-    water_pending.store(true);
-    water_notified = true;
-
-    d->ShowNotification("该喝水了");
-    Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
-}
+// -----------------------------------------------------------------------------
+// 主任务
+// -----------------------------------------------------------------------------
 
 static void AppsTask(void*) {
     TickType_t wake = xTaskGetTickCount();
-    const TickType_t period = pdMS_TO_TICKS(TICK_MS);
+    TickType_t period = pdMS_TO_TICKS(TICK_MS);
+
+    if (period < 1) period = 1;
+
+    int64_t next_music_check = 0;
 
     for (;;) {
         vTaskDelayUntil(&wake, period);
 
         int64_t now = Now();
 
-        if (request_open.exchange(false)) {
-            if (!active.load() && !IsGameActive()) {
-                ResetKeys();
+        if (!display)
+            display = Board::GetInstance().GetDisplay();
 
-                if (IsLocalSongPlaying())
-                    StopLocalSong();
-
-                Application::GetInstance().HajimiSetGameMode(true);
-
-                selected = 0;
-                current = MENU;
-                want_exit = false;
-                want_game = false;
-                want_sound = false;
-                active.store(true);
-            }
-        }
-
-        WaterTick(now);
-
-        if (!active.load()) continue;
-
-        display = Board::GetInstance().GetDisplay();
         if (!display) continue;
 
-        bool exit_now = false;
-        bool fetch_weather = false;
+        if (now >= next_music_check) {
+            local_song_playing = IsLocalSongPlaying();
 
-        {
-            DisplayLockGuard lock(display);
-            if (!lock) continue;
+            if (!local_song_playing)
+                local_song_started = false;
 
-            if (!root) {
-                CreateUI();
-                SetScreen(MENU);
-            }
+            next_music_check = now + 250;
+        }
 
-            HandleInput(now);
+        UpdateClock(now);
 
-            if (want_exit) {
-                DeleteUI();
-                exit_now = true;
-            } else {
-                RenderApp(now);
-                fetch_weather = current == CLOCK;
+        if (open_request.exchange(false)) {
+            if (!inside && !IsGameActive() &&
+                notice != NOTICE_ALARM) {
+                EnterMenu(now);
             }
         }
 
-        if (exit_now) {
+        ReminderTick(now);
+
+        HandleInput(now);
+
+        FunctionTick(now);
+
+        WeatherTick(now);
+
+        bool ui_ok = SyncUI(now);
+
+        if (leaving && ui_ok)
             FinishExit();
-            continue;
-        }
 
-        if (save_water) {
-            save_water = false;
-            Settings settings("hajimi", true);
-            settings.SetBool("water_on", water_enabled);  // v17 fix
-        }
+        SaveSettings();
 
-        if (fetch_weather)
-            RequestWeather(now);
+        HandleExternal(now);
 
-        if (want_sound) {
-            want_sound = false;
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
-        }
+        if (!inside && !leaving)
+            HomeTick(now);
 
-        TickType_t current_tick = xTaskGetTickCount();
+        TickType_t tick = xTaskGetTickCount();
 
-        if (current_tick - wake > period * 2)
-            wake = current_tick;
+        if (tick - wake > period * 2)
+            wake = tick;
     }
 }
 
 } // namespace
 
+// -----------------------------------------------------------------------------
+// 原有公开接口
+// -----------------------------------------------------------------------------
+
 bool IsAppsActive() {
-    return active.load() || request_open.load();
+    return active.load() ||
+           open_request.load() ||
+           alarm_pending.load();
 }
 
 void AppsInit() {
     if (started.exchange(true)) return;
 
-    {
-        Settings settings("hajimi", false);
-        water_enabled = settings.GetBool("water_on", false);  // v17 fix
-    }
+    LoadSettings();
 
-    water_due = Now() + WATER_MS;
+    pref.city = Clamp(pref.city, 0, CITY_COUNT - 1);
 
-    if (xTaskCreate(AppsTask, "hajimi_apps", 8192,
-                    nullptr, 3, nullptr) != pdPASS) {
+    int64_t now = Now();
+
+    water_due = now + WATER_INTERVAL;
+
+    tomato.Reset(25 * MINUTE);
+    countdown.Reset(countdown_minutes * MINUTE);
+
+    stopwatch.Reset();
+
+    ResetKeys();
+    ResetMemory();
+    ResetSnake();
+
+    clear_home = true;
+
+    if (xTaskCreate(AppsTask,
+                    "hajimi_apps",
+                    10240,
+                    nullptr,
+                    3,
+                    nullptr) != pdPASS) {
+
         started.store(false);
-        ESP_LOGE("hajimi_apps", "Task creation failed");
+        ESP_LOGE("hajimi_apps", "Unable to create application task");
     }
 }
 
 void OpenMenu() {
-    if (!active.load())
-        request_open.store(true);
+    if (!active.load() && !alarm_pending.load())
+        open_request.store(true);
 }
 
 void AppsMoveKey(bool up, bool down) {
@@ -1859,27 +4047,36 @@ void AppsMoveKey(bool up, bool down) {
         return;
     }
 
-    if (!active.load()) {
-        if (up && water_pending.load())
-            water_ack.store(2);
+    if (water_pending.load() && up) {
+        water_ack.store(2);
         return;
     }
+
+    if (!active.load() && !alarm_pending.load())
+        return;
 
     if (!held[index].exchange(true))
         pressed[index].store(true);
 }
 
 void AppsPrimaryKey() {
-    if (active.load()) {
-        key_primary.store(true);
-    } else if (water_pending.load()) {
+    if (water_pending.load()) {
         water_ack.store(1);
+        return;
     }
+
+    if (active.load() || alarm_pending.load())
+        primary_request.store(true);
 }
 
 void AppsStarKey() {
-    if (active.load())
-        key_star.store(true);
+    if (water_pending.load()) {
+        water_ack.store(2);
+        return;
+    }
+
+    if (active.load() || alarm_pending.load())
+        star_request.store(true);
 }
 
 bool WaterReminderPending() {
