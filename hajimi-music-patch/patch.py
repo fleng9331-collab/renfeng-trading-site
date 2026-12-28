@@ -194,13 +194,12 @@ if "HAJIMI v15 buttons" not in b:
         // HAJIMI v15 buttons. Dialogue: K1/GPIO10 vol+, K2/GPIO13 vol-
         // (press-down, no mute), K3#/GPIO14 stop+re-listen (below),
         // K4*/GPIO18 short or long 600ms = app menu (v21).
-        // Game: up=left, down=right (held), #=start/pause/restart,
-        // *=exit. Apps: up/down/#/* routed to hajimi_apps. App/game
+        // v28: honey game removed, no key reaches it. Apps:
+        // up/down/#/* routed to hajimi_apps. App
         // keys never touch volume or HajimiResetChat. While a water
         // reminder is pending in dialogue, # = drank, up = snooze.
         hajimi::AppsInit();  // background water-reminder task + NVS
         volume_up_button_.OnPressDown([this]() {
-            if (hajimi::IsGameActive()) { hajimi::GameMoveKey(true, true); return; }
             if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(true, true); return; }
             if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(false); return; }
             auto codec = GetAudioCodec();
@@ -210,11 +209,9 @@ if "HAJIMI v15 buttons" not in b:
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
         volume_up_button_.OnPressUp([]() {
-            hajimi::GameMoveKey(true, false);
             hajimi::AppsMoveKey(true, false);
         });
         volume_down_button_.OnPressDown([this]() {
-            if (hajimi::IsGameActive()) { hajimi::GameMoveKey(false, true); return; }
             if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(false, true); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
@@ -223,19 +220,16 @@ if "HAJIMI v15 buttons" not in b:
             GetDisplay()->ShowNotification("音量 " + std::to_string(volume));
         });
         volume_down_button_.OnPressUp([]() {
-            hajimi::GameMoveKey(false, false);
             hajimi::AppsMoveKey(false, false);
         });
         star_button_.OnClick([]() {
-            // HAJIMI v21: short * opens app menu/workbench; honey game
-            // is only reachable from inside the menu, never by a key;
-            // in apps * = back, in game * = exit.
+            // HAJIMI v28: short * opens app menu; in apps * = back.
+            // (Honey game deleted in v28: no menu item, no key.)
             if (hajimi::IsAppsActive()) { hajimi::AppsStarKey(); return; }
-            if (hajimi::IsGameActive()) { hajimi::ToggleGame(); return; }
             hajimi::OpenMenu();
         });
         star_button_.OnLongPress([]() {
-            if (!hajimi::IsGameActive() && !hajimi::IsAppsActive()) {
+            if (!hajimi::IsAppsActive()) {
                 hajimi::OpenMenu();
             }
         });
@@ -267,7 +261,6 @@ if "HAJIMI v13 K3" not in b:
     if "app.ToggleChatState();" not in b:
         sys.exit("FATAL: app.ToggleChatState() not found in board cc")
     b = b.replace("app.ToggleChatState();",
-                  "if (hajimi::IsGameActive()) { hajimi::GamePrimaryKey(); return; }  // HAJIMI v14 # in game\n"
                   "            if (hajimi::IsAppsActive()) { hajimi::AppsPrimaryKey(); return; }  // HAJIMI v15 # in apps\n"
                   "            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(true); return; }  // v15 water\n"
                   "            if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"

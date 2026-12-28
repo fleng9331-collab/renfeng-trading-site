@@ -1,5 +1,5 @@
 // hajimi_apps.cc
-// v21 / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v28 small-app girl animations (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
@@ -55,7 +55,7 @@ constexpr int TICK_MS = 50;
 constexpr int HOLD_MS = 400;
 constexpr int REPEAT_MS = 145;
 
-constexpr int ITEM_COUNT = 18;
+constexpr int ITEM_COUNT = 15;
 constexpr int PAGE_SIZE = 4;
 constexpr int PAGE_COUNT = (ITEM_COUNT + PAGE_SIZE - 1) / PAGE_SIZE;
 
@@ -101,33 +101,14 @@ constexpr uint32_t MET_MUTED    = 0xB08968;  // light brown hints
 constexpr double PI = 3.14159265358979323846;
 
 // v21 menu order: honey game moved from first slot into the game
-// cluster (after mole, before water); default selection is tomato.
+// v28: mole/honey/breath removed; default selection is tomato.
 // Enum order == names[] order == menu index; DrawIcon switches on the
 // enum names, so icons follow automatically.
 enum App {
-    TOMATO = 0,
-    CLOCK_PAGE,
-    WEATHER,
-    METRONOME,
-    DICE,
-    MOLE,
-    HONEY,
-    WATER,
-    STOPWATCH,
-    COUNTDOWN,
-    BREATH,
-    MEMORY,
-    SNAKE,
-    MOKUGYO,
-    ALARM,
-    CALENDAR,
-    COUNTER,
-    SETTINGS_PAGE,
-    MENU,
-    ABOUT_PAGE,
-    REBOOT_PAGE,
-    WIFI_DETAIL_PAGE,
-    TIMEZONE_PAGE
+    TOMATO = 0, CLOCK_PAGE, WEATHER, METRONOME, DICE,
+    WATER, STOPWATCH, COUNTDOWN, MEMORY, SNAKE,
+    MOKUGYO, ALARM, CALENDAR, COUNTER, SETTINGS_PAGE,
+    MENU, ABOUT_PAGE, REBOOT_PAGE, WIFI_DETAIL_PAGE, TIMEZONE_PAGE
 };
 
 enum Setting {
@@ -152,10 +133,9 @@ enum Notice {
 
 static const char* const names[ITEM_COUNT] = {
     "番茄钟", "时钟", "天气", "节拍器",
-    "骰子抽签", "打地鼠", "接蜂蜜", "喝水提醒",
-    "秒表", "倒计时", "呼吸放松", "记忆翻牌",
-    "贪吃蛇", "敲木鱼", "闹钟", "日历",
-    "计数器", "设置"
+    "骰子抽签", "喝水提醒", "秒表", "倒计时",
+    "记忆翻牌", "贪吃蛇", "敲木鱼", "闹钟",
+    "日历", "计数器", "设置"
 };
 
 static const char* const setting_names[SETTING_COUNT] = {
@@ -279,7 +259,6 @@ int64_t repeat_at[2]{};
 
 bool inside = false;
 bool leaving = false;
-bool launch_game = false;
 bool sound_request = false;
 bool restart_request = false;
 bool music_request = false;
@@ -300,6 +279,7 @@ int64_t music_message_until = 0;
 bool music_failed = false;
 
 Notice notice = NOTICE_NONE;
+int64_t notice_since = 0;
 int64_t notice_until = 0;
 int64_t notice_next_sound = 0;
 
@@ -966,6 +946,7 @@ static int Weekday(int year, int month, int day) {
 }
 
 int calendar_month = 2026 * 12;
+int64_t calendar_changed_at = -10000;
 int alarm_field = 0;
 int alarm_last_day = -1;
 
@@ -1523,21 +1504,9 @@ bool dice_rolling = false;
 int64_t dice_end = 0;
 int64_t dice_next = 0;
 
-int mole_pos = 4;
-int mole_target = 4;
-int mole_score = 0;
-
-bool mole_running = false;
-bool mole_finished = false;
-
-int64_t mole_next = 0;
-int64_t mole_since = 0;
-int64_t mole_end = 0;
-
-int64_t breath_start = 0;
-int wood_count = 0;
 int64_t wood_hit = -1000;
 int64_t counter_changed = -1000;
+int64_t memory_match_at = -10000;
 
 struct MemoryData {
     int cards[8]{};
@@ -1599,6 +1568,7 @@ static void ShowNotice(Notice type, int64_t now) {
     }
 
     notice = type;
+    notice_since = now;
 
     notice_until =
         now + (type == NOTICE_ALARM ? 30000 : 15000);
@@ -1742,6 +1712,7 @@ static void FlipMemory(int64_t now) {
         memory.matched[i] = true;
 
         ++memory.pairs;
+        memory_match_at = now;
 
         memory.first = -1;
         memory.second = -1;
@@ -1876,33 +1847,6 @@ static void SnakeTick(int64_t now) {
 // 其他功能更新
 // -----------------------------------------------------------------------------
 
-static void NewMole(int64_t now) {
-    int previous = mole_target;
-
-    do {
-        mole_target = Random(9);
-    } while (mole_target == previous);
-
-    mole_since = now;
-
-    mole_next =
-        now + Clamp(1800 - mole_score * 35, 750, 1800);
-}
-
-static void MoleTick(int64_t now) {
-    if (!mole_running) return;
-
-    if (now >= mole_end) {
-        mole_running = false;
-        mole_finished = true;
-        sound_request = true;
-        return;
-    }
-
-    if (now >= mole_next)
-        NewMole(now);
-}
-
 static void StartDice(int64_t now) {
     if (dice_rolling) return;
 
@@ -1940,10 +1884,6 @@ static void FunctionTick(int64_t now) {
     switch (current) {
     case DICE:
         DiceTick(now);
-        break;
-
-    case MOLE:
-        MoleTick(now);
         break;
 
     case MEMORY:
@@ -2226,26 +2166,6 @@ static void DrawPips(const Pen& p, int value) {
 
 static void DrawIcon(const Pen& p, int id, int a, int b) {
     switch (id) {
-    case HONEY:
-        p.Rect(10, 16, 44, 42, BROWN, 12);
-        p.Rect(13, 19, 38, 36, 0xF6AC36, 10);
-
-        p.Rect(16, 8, 32, 13, BROWN, 4);
-        p.Rect(18, 10, 28, 8, GOLD, 3);
-
-        p.Rect(13, 18, 38, 8, 0xFFD868, 4);
-        p.Rect(19, 21, 6, 12, 0xFFD868, 3);
-        p.Rect(36, 21, 7, 8, 0xFFD868, 3);
-
-        p.Circle(32, 40, 11, 0xFFF3CE);
-        p.Circle(28, 38, 4, SKY);
-        p.Circle(36, 38, 4, SKY);
-
-        p.Rect(25, 39, 14, 7, 0xF0992D, 4);
-        p.Line(30, 40, 30, 45, BROWN, 2);
-        p.Line(35, 40, 35, 45, BROWN, 2);
-        break;
-
     case TOMATO:
         p.Circle(24, 35, 20, 0xB94448);
         p.Circle(40, 35, 20, 0xB94448);
@@ -2340,34 +2260,6 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         DrawPips(p, a < 1 ? 5 : a);
         break;
 
-    case MOLE: {
-        int lift = a < 0 ? 24 : Clamp(a, 0, 24);
-
-        p.Rect(4, 43, 56, 16, 0xA16D44, 8);
-        p.Rect(9, 45, 46, 10, 0x68412F, 5);
-
-        if (lift > 0) {
-            int y = 39 - lift;
-
-            p.Circle(17, y + 4, 6, BROWN);
-            p.Circle(47, y + 4, 6, BROWN);
-            p.Circle(17, y + 4, 3, 0xEAB292);
-            p.Circle(47, y + 4, 3, 0xEAB292);
-
-            p.Rect(13, y, 38, 51 - y, 0xAE7350, 17);
-
-            p.Circle(24, y + 12, 3, DARK);
-            p.Circle(40, y + 12, 3, DARK);
-
-            p.Rect(23, y + 16, 18, 11, 0xF4CBA5, 6);
-            p.Circle(32, y + 17, 4, 0x59382C);
-            p.Rect(29, y + 22, 6, 5, WHITE, 1);
-        }
-
-        p.Rect(5, 51, 54, 9, 0xBF8954, 5);
-        break;
-    }
-
     case WATER: {
         int level = a < 0 ? 65 : Clamp(a, 0, 100);
 
@@ -2450,27 +2342,6 @@ static void DrawIcon(const Pen& p, int id, int a, int b) {
         if (percent > 0)
             p.Line(32, 30, 32, 39, GOLD, 2);
 
-        break;
-    }
-
-    case BREATH: {
-        int radius = a < 0 ? 15 : Clamp(a, 9, 18);
-
-        for (int i = 0; i < 6; ++i) {
-            double angle = i * PI / 3.0;
-
-            int x = 32 + static_cast<int>(
-                std::lround(std::cos(angle) * radius));
-
-            int y = 32 + static_cast<int>(
-                std::lround(std::sin(angle) * radius));
-
-            p.Circle(x, y, 11,
-                     i % 2 ? 0xA7D9F7 : 0x9ADDCF);
-        }
-
-        p.Circle(32, 32, 13, WHITE);
-        p.Circle(32, 32, 9, GOLD);
         break;
     }
 
@@ -6657,6 +6528,597 @@ static void DrawBeatRings(const Pen& p,
     }
 }
 
+// ----------------------------------------------------------------------------
+// v28 girl scenes: the SAME pink-hair picture (kHjOpen/Half/Shut, the
+// metronome frames) reused in every small app, with drawn props synced
+// to her motion. No code-drawn character, no new face. Background of
+// the source picture is cut out by flood fill so she sits on the app
+// background; interior whites (clothes, eye highlights) are enclosed
+// by outlines and survive. All motion is sine/ease interpolated at
+// the 50ms frame tick: slow, soft, no jump cuts, no crossfade ghost.
+// ----------------------------------------------------------------------------
+
+enum GirlScene {
+    GS_TOMATO = 1, GS_CLOCK, GS_WEATHER, GS_WATER, GS_STOPWATCH,
+    GS_COUNTDOWN, GS_MEMORY, GS_WOOD, GS_ALARM, GS_CALENDAR,
+    GS_COUNTER, GS_WATER_HOME
+};
+
+static uint16_t kGirlCanvas[124 * 124];
+static lv_image_dsc_t kGirlImage{};
+static bool kGirlBgMask[124 * 124];
+static bool kGirlBgReady = false;
+
+static bool GirlNearWhite(uint16_t v) {
+    return ((v >> 11) & 31) >= 29 &&
+           ((v >> 5) & 63) >= 58 &&
+           (v & 31) >= 29;
+}
+
+static void GirlBuildBgMask() {
+    if (kGirlBgReady) return;
+    kGirlBgReady = true;
+    static int queue[124 * 124];
+    int head = 0, tail = 0;
+    auto push = [&](int x, int y) {
+        if (x < 0 || y < 0 || x >= 124 || y >= 124) return;
+        int i = y * 124 + x;
+        if (kGirlBgMask[i]) return;
+        if (!GirlNearWhite(kHjOpen[i])) return;
+        kGirlBgMask[i] = true;
+        queue[tail++] = i;
+    };
+    for (int i = 0; i < 124; ++i) {
+        push(i, 0); push(i, 123); push(0, i); push(123, i);
+    }
+    while (head < tail) {
+        int i = queue[head++];
+        int x = i % 124, y = i / 124;
+        push(x + 1, y); push(x - 1, y);
+        push(x, y + 1); push(x, y - 1);
+    }
+}
+
+static uint16_t GirlRgb565(uint32_t rgb) {
+    return static_cast<uint16_t>(
+        (((rgb >> 19) & 31) << 11) |
+        (((rgb >> 10) & 63) << 5) |
+        ((rgb >> 3) & 31));
+}
+
+// Render her at dest size (<=124) with head tilt (deg), vertical bob
+// (source px, +down), eyelid 0/1/2, on background colour bg.
+static void GirlRender(int size, float head_deg, float bob_src,
+                       int lid, uint32_t bg, float sway_phase) {
+    GirlBuildBgMask();
+    size = Clamp(size, 16, 124);
+    const uint16_t* source =
+        lid == 2 ? kHjShut : lid == 1 ? kHjHalf : kHjOpen;
+    const uint16_t bg565 = GirlRgb565(bg);
+    const float body_deg = head_deg * 0.15f;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            float sx = (x + 0.5f) * (124.0f / size);
+            float sy = (y + 0.5f) * (124.0f / size) - bob_src;
+            float bx = sx, by = sy;
+            HjInverseRotate(bx, by, 62.0f, 108.0f, body_deg);
+            float hx = bx, hy = by;
+            HjInverseRotate(hx, hy, 62.0f, 90.0f, head_deg);
+            const float head_weight =
+                1.0f - HjSmooth(100.0f, 118.0f, by);
+            sx = bx + (hx - bx) * head_weight;
+            sy = by + (hy - by) * head_weight;
+            if (by > 52.0f) {
+                const float tip = HjSmooth(52.0f, 98.0f, by);
+                const float side = (bx - 62.0f) / 62.0f;
+                sx += cosf(sway_phase - 0.55f) * 1.4f * tip * side;
+            }
+            const int ix = Clamp(static_cast<int>(sx), 0, 123);
+            const int iy = Clamp(static_cast<int>(sy), 0, 123);
+            const int idx = iy * 124 + ix;
+            kGirlCanvas[y * size + x] =
+                kGirlBgMask[idx] ? bg565 : source[idx];
+        }
+    }
+    kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+    kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
+    kGirlImage.header.w = size;
+    kGirlImage.header.h = size;
+    kGirlImage.header.stride = size * 2;
+    kGirlImage.data_size = size * size * 2;
+    kGirlImage.data =
+        reinterpret_cast<const uint8_t*>(kGirlCanvas);
+}
+
+static float GirlEase(float t) {
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    return t * t * (3.f - 2.f * t);
+}
+
+static float GirlLerp(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+static void GirlSparkle(const Pen& p, int x, int y, int r,
+                        uint32_t color) {
+    p.Line(x - r, y, x + r, y, color, 2);
+    p.Line(x, y - r, x, y + r, color, 2);
+    p.Circle(x, y, 1, color);
+}
+
+static void GirlHeart(const Pen& p, int x, int y, int s,
+                      uint32_t color) {
+    p.Circle(x - s / 2, y - s / 3, s / 2, color);
+    p.Circle(x + s / 2, y - s / 3, s / 2, color);
+    p.Line(x - s + 1, y, x, y + s, color, s > 5 ? 4 : 3);
+    p.Line(x + s - 1, y, x, y + s, color, s > 5 ? 4 : 3);
+}
+
+static void GirlZzz(const Pen& p, int x, int y, int s,
+                    uint32_t color) {
+    p.Line(x - s, y - s, x + s, y - s, color, 2);
+    p.Line(x + s, y - s, x - s, y + s, color, 2);
+    p.Line(x - s, y + s, x + s, y + s, color, 2);
+}
+
+// Glass of water, centre (cx,cy), tilt01 tips the rim toward her mouth.
+static void GirlCup(const Pen& p, int cx, int cy, float tilt01,
+                    int level_pct, int w = 20, int h = 24) {
+    const int tip = static_cast<int>(tilt01 * 5.0f);
+    const int x = cx - w / 2, y = cy - h / 2;
+    // straw
+    p.Line(cx + 6, y - 7, cx + 2 - tip, y + 5, PINK, 3);
+    // glass body (slightly tapered by inset rows)
+    p.Rect(x, y, w, h, 0xBFE3F7, 4);
+    p.Rect(x + 2, y + 2, w - 4, h - 4, WHITE, 3);
+    const int lh = Clamp(level_pct, 0, 100) * (h - 8) / 100;
+    if (lh > 0) {
+        p.Rect(x + 3, y + h - 3 - lh, w - 6, lh, SKY, 3);
+        p.Rect(x + 3, y + h - 3 - lh, w - 6, 3, BLUE, 2);
+        p.Circle(x + 8, y + h - 8, 2, WHITE);
+        p.Circle(x + 15, y + h - 13, 1, WHITE);
+    }
+    p.Line(x + 1, y + 1 - tip / 2, x + w - 1, y + 1 + tip / 2,
+           BLUE, 3);
+    p.Line(x + 5, y + 5, x + 5, y + 13, 0xDFF3FD, 3);
+}
+
+static void DrawGirlScene(const Pen& p, int w, int h,
+                          int scene, int param) {
+    const int64_t now = esp_timer_get_time() / 1000;
+    const float sec = static_cast<float>(now % 120000) / 1000.0f;
+    const float sway = sec * 6.2831853f / 4.4f;
+    Pen px{p.layer, p.ox, p.oy, 64};  // exact-pixel pen
+
+    const bool home = scene == GS_WATER_HOME;
+    const bool strip = !home && h <= 44;
+    const uint32_t bg = home ? WHITE : BG;
+    px.RawRect(0, 0, w, h, bg, 0);
+    if (!home) {
+        // soft ground ellipse under her and the prop
+        px.RawRect(6, h - 9, w - 12, 7, 0xE4EEF8, 3);
+    }
+
+    int girl_size, girl_x, girl_y;
+    if (home) {
+        girl_size = 124; girl_x = 2; girl_y = 1;
+    } else if (strip) {
+        girl_size = h - 2; girl_x = 3; girl_y = 1;
+    } else {
+        girl_size = h - 6; girl_x = 6; girl_y = 3;
+    }
+    const int prop = strip ? h - 8 : 46;
+    const int prop_x = w - prop - 6;
+    const int prop_y = strip ? 4 : (h - prop) / 2;
+
+    float head = sinf(sway) * 2.0f;
+    float bob = sinf(sec * 6.2831853f / 3.6f) * 1.1f;
+    int lid = 0;
+    const int blink = static_cast<int>(now % 5200);
+    if (blink >= 4720 && blink < 4810) lid = 1;
+    else if (blink >= 4810 && blink < 4890) lid = 2;
+    else if (blink >= 4890 && blink < 4980) lid = 1;
+
+    // Per-scene motion offsets, decided before she is drawn.
+    float cup_lift = 0.0f;   // 0 = cup down, 1 = cup at mouth
+    float hit01 = 0.0f;
+    if (scene == GS_WATER || home) {
+        const bool on = home || param > 0;
+        if (on) {
+            // 5.2s cycle: rest, lift (ease), sip, lower, rest.
+            float cycle = fmodf(sec, 5.2f);
+            if (home) {
+                // Ease in from the home pose: cup starts down and
+                // rises over the first 1.4s, no jump cut.
+                const float since =
+                    static_cast<float>(now - notice_since) / 1000.0f;
+                if (since < 1.4f)
+                    cycle = since * (1.9f / 1.4f) + 0.9f;
+                else
+                    cycle = fmodf(since - 1.4f + 2.8f, 5.2f);
+            }
+            if (cycle < 0.9f) cup_lift = 0.0f;
+            else if (cycle < 2.1f)
+                cup_lift = GirlEase((cycle - 0.9f) / 1.2f);
+            else if (cycle < 3.4f) cup_lift = 1.0f;
+            else if (cycle < 4.4f)
+                cup_lift = 1.0f - GirlEase((cycle - 3.4f) / 1.0f);
+            else cup_lift = 0.0f;
+            head += cup_lift * -2.6f;      // tip back to sip
+            bob += cup_lift * -0.8f;
+            if (cup_lift > 0.85f) lid = 1; // content half-closed eyes
+        } else {
+            lid = (now % 3400) < 1700 ? 1 : lid;
+            head += 1.5f;
+        }
+    } else if (scene == GS_WOOD) {
+        const int64_t age = now - wood_hit;
+        if (age >= 0 && age < 130)
+            hit01 = GirlEase(static_cast<float>(age) / 130.0f);
+        else if (age >= 130 && age < 460)
+            hit01 = 1.0f -
+                GirlEase(static_cast<float>(age - 130) / 330.0f);
+        head += hit01 * 3.2f;              // nod into the strike
+        bob += hit01 * 1.6f;
+        if (hit01 > 0.8f) lid = 2;
+    } else if (scene == GS_MEMORY) {
+        const bool mismatch = (param / 100) % 10 == 1;
+        const int64_t age = now - memory_match_at;
+        if (mismatch) {
+            head += sinf(sec * 6.2831853f / 0.9f) * 2.4f;
+        } else if (age >= 0 && age < 800) {
+            bob -= sinf(static_cast<float>(age) / 800.0f *
+                        3.14159265f) * 3.0f;  // happy hop
+            lid = 1;
+        }
+    } else if (scene == GS_TOMATO || scene == GS_COUNTDOWN) {
+        const bool finished = (param / 1000) % 10 == 1;
+        if (finished) {
+            bob -= fabsf(sinf(sec * 6.2831853f / 1.6f)) * 2.6f;
+            lid = 1;
+        }
+    } else if (scene == GS_STOPWATCH) {
+        const bool running = param >= 100000;
+        if (running)
+            head += sinf(sec * 6.2831853f) * 1.6f;  // nod each second
+    } else if (scene == GS_ALARM) {
+        const bool on = (param / 2000) % 2 == 1;
+        if (on) head += sinf(sec * 6.2831853f / 1.1f) * 1.4f;
+        else { lid = (now % 3400) < 1700 ? 1 : lid; head += 1.5f; }
+    } else if (scene == GS_WEATHER) {
+        const int code = param - 2;
+        if (code == 0)  // sunny: gentle bounce
+            bob -= fabsf(sinf(sec * 6.2831853f / 2.2f)) * 1.6f;
+        else if (code >= 51)  // rain/snow: huddle tilt
+            head += 2.0f;
+    } else if (scene == GS_CLOCK) {
+        head += 1.8f;  // glance toward the dial
+    }
+
+    GirlRender(girl_size, head, bob, lid, bg, sway);
+    {
+        lv_area_t area{};
+        area.x1 = p.ox + girl_x;
+        area.y1 = p.oy + girl_y;
+        area.x2 = area.x1 + girl_size - 1;
+        area.y2 = area.y1 + girl_size - 1;
+        lv_draw_image_dsc_t image;
+        lv_draw_image_dsc_init(&image);
+        image.src = &kGirlImage;
+        lv_draw_image(p.layer, &image, &area);
+    }
+
+    auto icon = [&](int ix, int iy, int size, int id, int a, int b) {
+        Pen ip{p.layer, p.ox + ix, p.oy + iy, size};
+        DrawIcon(ip, id, a, b);
+    };
+    const int pcx = prop_x + prop / 2;
+    const int pcy = prop_y + prop / 2;
+
+    switch (scene) {
+    case GS_TOMATO:
+    case GS_COUNTDOWN: {
+        const int percent = Clamp(param % 1000, 0, 100);
+        const bool finished = (param / 1000) % 10 == 1;
+        const bool rest = scene == GS_TOMATO &&
+                          (param / 2000) % 2 == 1;
+        const bool running = (param / 4000) % 2 == 1;
+        if (scene == GS_TOMATO) {
+            icon(prop_x, prop_y, prop, TOMATO,
+                 (100 - percent) * 360 / 100, -1);
+            // progress dots around the tomato, lit as time passes
+            for (int i = 0; i < 12; ++i) {
+                const float ang =
+                    (i * 30 - 90) * 3.14159265f / 180.0f;
+                const int dx = pcx + static_cast<int>(
+                    cosf(ang) * (prop / 2 + 5));
+                const int dy = pcy + static_cast<int>(
+                    sinf(ang) * (prop / 2 + 5));
+                const bool lit = (100 - percent) * 12 / 100 > i;
+                px.Circle(dx, dy, lit ? 2 : 1,
+                          lit ? RED : LINE);
+            }
+        } else {
+            icon(prop_x, prop_y, prop, COUNTDOWN, percent, -1);
+            if (running && !finished) {
+                // falling sand grains, smooth loop
+                for (int i = 0; i < 3; ++i) {
+                    const float fall =
+                        fmodf(sec * 0.9f + i * 0.33f, 1.0f);
+                    px.Circle(pcx, prop_y + 14 +
+                              static_cast<int>(fall * 16),
+                              1, GOLD);
+                }
+            }
+        }
+        if (finished) {
+            GirlHeart(px, pcx - 18, prop_y + 2, 6, PINK);
+            GirlHeart(px, pcx + 16, prop_y - 2, 5, RED);
+            GirlSparkle(px, girl_x + girl_size + 4, 12, 4, GOLD);
+        } else if (rest) {
+            GirlZzz(px, pcx + 14, prop_y + 4, 4, BLUE);
+            GirlZzz(px, pcx + 22, prop_y - 4, 3, SKY);
+        } else if (running) {
+            const int tw = static_cast<int>(sec * 2) % 2;
+            GirlSparkle(px, prop_x - 4, prop_y + 8 + tw * 3, 3,
+                        GOLD);
+        }
+        break;
+    }
+    case GS_CLOCK: {
+        // Dial with smooth (fractional) second hand.
+        const int cx = pcx, cy = pcy, r = prop / 2;
+        px.Circle(cx, cy, r, INK);
+        px.Circle(cx, cy, r - 3, WHITE);
+        for (int i = 0; i < 12; ++i) {
+            const float ang = i * 3.14159265f / 6.0f;
+            px.Circle(cx + static_cast<int>(sinf(ang) * (r - 6)),
+                      cy - static_cast<int>(cosf(ang) * (r - 6)),
+                      i % 3 == 0 ? 2 : 1, MUTED);
+        }
+        if (param >= 0) {
+            const float frac =
+                static_cast<float>(now % 1000) / 1000.0f;
+            const float s = (param % 60) + frac;
+            const float m = ((param / 60) % 60) + s / 60.0f;
+            const float hh = ((param / 3600) % 12) + m / 60.0f;
+            auto hand = [&](float turns, int len, uint32_t color,
+                            int width) {
+                const float ang = turns * 6.2831853f;
+                px.Line(cx, cy,
+                        cx + static_cast<int>(sinf(ang) * len),
+                        cy - static_cast<int>(cosf(ang) * len),
+                        color, width);
+            };
+            hand(hh / 12.0f, r * 45 / 100, INK, 4);
+            hand(m / 60.0f, r * 68 / 100, BLUE, 3);
+            hand(s / 60.0f, r * 78 / 100, RED, 2);
+            // pendulum dot swinging with the seconds, below dial
+            const int swing = static_cast<int>(
+                sinf(sec * 3.14159265f) * 10.0f);
+            px.Line(cx, cy + r - 2, cx + swing, cy + r + 7,
+                    MUTED, 2);
+            px.Circle(cx + swing, cy + r + 8, 3, GOLD);
+        }
+        px.Circle(cx, cy, 3, RED);
+        break;
+    }
+    case GS_WEATHER: {
+        const int code = param - 2;
+        const int phase =
+            static_cast<int>(fmodf(sec * 24.0f, 360.0f));
+        if (param <= 1) {
+            icon(prop_x, prop_y, prop, WEATHER, 3, 0);
+            for (int i = 0; i < 3; ++i) {
+                const float pulse =
+                    0.5f + 0.5f * sinf(sec * 4.0f - i * 1.1f);
+                px.Circle(pcx - 12 + i * 12, prop_y + prop + 6,
+                          pulse > 0.6f ? 3 : 2,
+                          pulse > 0.6f ? BLUE : LINE);
+            }
+        } else {
+            icon(prop_x, prop_y, prop, WEATHER, code, phase % 30);
+            const bool snow = (code >= 71 && code <= 77) ||
+                              code == 85 || code == 86;
+            const bool rain = code >= 51 && !snow;
+            if (rain || snow) {
+                // falling drops/flakes beside her, smooth loop
+                for (int i = 0; i < 7; ++i) {
+                    const float fall = fmodf(
+                        sec * (snow ? 0.35f : 0.8f) +
+                        i * 0.17f, 1.0f);
+                    const int dx = girl_x + girl_size + 2 +
+                                   (i * 9) % 34;
+                    const int dy = 4 + static_cast<int>(
+                        fall * (h - 14));
+                    if (snow) px.Circle(dx, dy, 2, SKY);
+                    else px.Line(dx, dy, dx - 2, dy + 5, BLUE, 2);
+                }
+                // puddle ripple
+                const float rip = fmodf(sec * 0.7f, 1.0f);
+                px.RawRect(pcx - 4 - static_cast<int>(rip * 12),
+                           h - 8,
+                           8 + static_cast<int>(rip * 24), 3,
+                           BlendColor(SKY, bg,
+                                      static_cast<int>(rip * 200)),
+                           2);
+            } else if (code == 0) {
+                GirlSparkle(px, prop_x - 2, prop_y + 6, 4, GOLD);
+                GirlSparkle(px, pcx + 16, prop_y + prop - 4, 3,
+                            ORANGE);
+            }
+        }
+        break;
+    }
+    case GS_WATER:
+    case GS_WATER_HOME: {
+        const bool on = home || param > 0;
+        const int mouth_x = girl_x + girl_size * 62 / 124;
+        const int mouth_y = girl_y + girl_size * 78 / 124;
+        const int rest_x = home ? 104 : w - 26;
+        const int rest_y = home ? 110 : h - 20;
+        const int sip_x = mouth_x + girl_size / 10;
+        const int sip_y = mouth_y + girl_size / 5;
+        const int cx = static_cast<int>(
+            GirlLerp(rest_x, sip_x, cup_lift));
+        const int cy = static_cast<int>(
+            GirlLerp(rest_y, sip_y, cup_lift) -
+            sinf(cup_lift * 3.14159265f) * 6.0f);
+        const int level = on
+            ? 78 - static_cast<int>(cup_lift * 22.0f) : 30;
+        GirlCup(px, cx, cy, cup_lift, level,
+                home ? 26 : 20, home ? 30 : 24);
+        if (cup_lift > 0.85f) {
+            // little sip bubbles / hearts by the cup
+            const float bub = fmodf(sec * 1.4f, 1.0f);
+            px.Circle(cx + 16, cy - 14 -
+                      static_cast<int>(bub * 8), 2, SKY);
+            GirlHeart(px, mouth_x - girl_size / 4, mouth_y - 16,
+                      5, PINK);
+        }
+        if (!on)
+            GirlZzz(px, w - 16, 14, 4, MUTED);
+        break;
+    }
+    case GS_STOPWATCH: {
+        const bool running = param >= 100000;
+        const int elapsed10 = param % 100000;
+        const int degree = (elapsed10 * 6) % 360;
+        icon(prop_x, prop_y, prop, STOPWATCH, degree, -1);
+        if (running) {
+            // waving lap flag beside the watch
+            const int wave = static_cast<int>(
+                sinf(sec * 6.2831853f / 0.8f) * 3.0f);
+            px.Line(prop_x - 6, prop_y + 26, prop_x - 6,
+                    prop_y + 6, BROWN, 2);
+            px.Line(prop_x - 6, prop_y + 7,
+                    prop_x + 6, prop_y + 10 + wave, PINK, 5);
+            px.Line(prop_x - 6, prop_y + 13,
+                    prop_x + 6, prop_y + 16 + wave, PINK, 5);
+        }
+        break;
+    }
+    case GS_MEMORY: {
+        const int pairs = param % 10;
+        // two mini cards at right, front card flips slowly
+        const float flip =
+            0.5f + 0.5f * cosf(sec * 6.2831853f / 3.2f);
+        const int cw = 6 + static_cast<int>(flip * 14.0f);
+        px.RawRect(w - 30, 5, 20, 26, LAVENDER, 4);
+        px.RawRect(w - 30, 5, 20, 26, PURPLE, 4);
+        px.RawRect(w - 28, 7, 16, 22, WHITE, 3);
+        GirlHeart(px, w - 20, 16, 5, PINK);
+        px.RawRect(w - 12 - cw / 2, 5, cw, 26, BLUE, 4);
+        if (cw > 12)
+            px.Circle(w - 12, 18, 4, WHITE);
+        // hearts for matched pairs, in the middle
+        for (int i = 0; i < pairs && i < 4; ++i)
+            GirlHeart(px, girl_x + girl_size + 12 + i * 14,
+                      h / 2 + 2, 5, i % 2 ? RED : PINK);
+        if (pairs == 4)
+            GirlSparkle(px, girl_x + girl_size + 8, 10, 4, GOLD);
+        break;
+    }
+    case GS_WOOD: {
+        icon(prop_x, prop_y + 4, prop, MOKUGYO,
+             static_cast<int>(hit01 * 12.0f), -1);
+        const int64_t age = now - wood_hit;
+        if (age >= 0 && age < 650) {
+            // sound ripple expanding from the mokugyo
+            const float rip =
+                static_cast<float>(age) / 650.0f;
+            const int rr = 8 + static_cast<int>(rip * 22.0f);
+            const uint32_t col = BlendColor(
+                GOLD, bg, static_cast<int>(rip * 210.0f));
+            px.Line(pcx - rr, pcy - rr / 2, pcx - rr + 4,
+                    pcy - rr / 2 - 4, col, 2);
+            px.Line(pcx + rr, pcy - rr / 2, pcx + rr - 4,
+                    pcy - rr / 2 - 4, col, 2);
+            px.Circle(pcx, prop_y - 2 -
+                      static_cast<int>(rip * 6.0f), 2, col);
+        }
+        if (param > 0 && param % 10 == 0 && age >= 0 && age < 900)
+            GirlHeart(px, pcx - 20, prop_y, 5, PINK);
+        break;
+    }
+    case GS_ALARM: {
+        const bool on = (param / 2000) % 2 == 1;
+        const int seconds = (param % 2000) * 60;
+        const int shake = on
+            ? static_cast<int>(sinf(sec * 6.2831853f / 0.55f) *
+                               1.6f)
+            : 0;
+        icon(prop_x + shake, prop_y, prop, ALARM, seconds, -1);
+        if (on) {
+            // ringing arcs either side of the bells, pulsing out
+            for (int side = -1; side <= 1; side += 2) {
+                const float rip = fmodf(sec * 1.1f, 1.0f);
+                const int rr = 6 + static_cast<int>(rip * 9.0f);
+                const uint32_t col = BlendColor(
+                    RED, bg, static_cast<int>(rip * 200.0f));
+                const int bx = pcx + side * (prop / 3 + rr);
+                px.Line(bx, prop_y + 4, bx + side * 3,
+                        prop_y + 10, col, 2);
+                px.Line(bx, prop_y + 14, bx + side * 3,
+                        prop_y + 20, col, 2);
+            }
+        } else {
+            GirlZzz(px, pcx + 18, prop_y + 2, 4, MUTED);
+            GirlZzz(px, pcx + 26, prop_y - 6, 3, SKY);
+        }
+        break;
+    }
+    case GS_CALENDAR: {
+        icon(prop_x, prop_y, prop, CALENDAR, -1, -1);
+        // page flip right after the month changes
+        const int64_t age = now - calendar_changed_at;
+        if (age >= 0 && age < 700) {
+            const float flip =
+                GirlEase(static_cast<float>(age) / 700.0f);
+            const int pw =
+                static_cast<int>((1.0f - flip) * prop * 0.7f);
+            if (pw > 2)
+                px.RawRect(prop_x + prop - pw, prop_y + 3, pw,
+                           prop - 6, 0xFFF3CE, 3);
+        }
+        // today dot pulsing under the calendar
+        const int today = param % 32;
+        if (today > 0) {
+            const float pulse =
+                0.5f + 0.5f * sinf(sec * 3.14159265f);
+            px.Circle(pcx, prop_y + prop + 3,
+                      pulse > 0.6f ? 3 : 2, RED);
+        }
+        GirlSparkle(px, girl_x + girl_size + 10, 12, 3, GOLD);
+        break;
+    }
+    case GS_COUNTER: {
+        const int64_t age = now - counter_changed;
+        float scale = 1.0f;
+        if (age >= 0 && age < 450)
+            scale = 1.0f + sinf(static_cast<float>(age) / 450.0f *
+                                3.14159265f) * 0.13f;
+        const int size = static_cast<int>(prop * scale);
+        icon(pcx - size / 2, pcy - size / 2, size, COUNTER, -1, -1);
+        if (age >= 0 && age < 700) {
+            const float rise =
+                static_cast<float>(age) / 700.0f;
+            GirlSparkle(px, pcx - 20,
+                        prop_y + 8 -
+                            static_cast<int>(rise * 8.0f),
+                        3, GOLD);
+            GirlSparkle(px, pcx + 20,
+                        prop_y + 14 -
+                            static_cast<int>(rise * 10.0f),
+                        4, PINK);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // LVGL 对象池
 // -----------------------------------------------------------------------------
@@ -6665,11 +7127,11 @@ enum GraphicType {
     GRAPH_DIGIT = 100,
     GRAPH_MONTH,
     GRAPH_SNAKE,
-    GRAPH_BREATH,
     GRAPH_CARD_BACK,
     GRAPH_IP,
     GRAPH_CELSIUS,
-    GRAPH_BEAT_RINGS
+    GRAPH_BEAT_RINGS,
+    GRAPH_GIRL
 };
 
 struct Node {
@@ -6925,7 +7387,8 @@ struct Graphic : Node {
 uint8_t snake_pixels[SNAKE_MAX]{};
 
 static void DrawMonth(const Pen& p,
-                      int year, int month, int today) {
+                      int year, int month, int today,
+                      int cell_w = 18, int cell_h = 18) {
     int first = Weekday(year, month, 1);
     int total = DaysInMonth(year, month);
 
@@ -6935,24 +7398,29 @@ static void DrawMonth(const Pen& p,
         int col = index % 7;
         int row = index / 7;
 
-        int x = p.ox + col * 18;
-        int y = p.oy + row * 18;
+        int x = p.ox + col * cell_w;
+        int y = p.oy + row * cell_h;
 
         uint32_t color = col == 0 || col == 6 ? PINK : INK;
 
         if (d == today) {
-            p.RawRect(x + 1, y + 1, 16, 16, BLUE, 6);
+            p.RawRect(x + 1, y + 1, cell_w - 2, cell_h - 2,
+                      BLUE, 5);
             color = WHITE;
         }
 
+        const int dw = cell_w >= 16 ? 6 : 5;
+        const int dh = cell_h - 4;
+        const int dy = y + 2;
         if (d >= 10) {
-            SegmentDigit(p, x + 2, y + 3, 6, 12, 2,
+            SegmentDigit(p, x + (cell_w - dw * 2 - 1) / 2, dy,
+                         dw, dh, 2,
                          static_cast<char>('0' + d / 10), color);
-
-            SegmentDigit(p, x + 10, y + 3, 6, 12, 2,
+            SegmentDigit(p, x + (cell_w - dw * 2 - 1) / 2 + dw + 1,
+                         dy, dw, dh, 2,
                          static_cast<char>('0' + d % 10), color);
         } else {
-            SegmentDigit(p, x + 6, y + 3, 6, 12, 2,
+            SegmentDigit(p, x + (cell_w - dw) / 2, dy, dw, dh, 2,
                          static_cast<char>('0' + d), color);
         }
     }
@@ -7057,34 +7525,12 @@ static void GraphicEvent(lv_event_t* e) {
         break;
 
     case GRAPH_MONTH:
-        DrawMonth(p, g->a, g->b, g->c);
+        DrawMonth(p, g->a, g->b, g->c, g->w / 7, g->h / 6);
         break;
 
     case GRAPH_SNAKE:
         DrawSnakeBoard(p);
         break;
-
-    case GRAPH_BREATH: {
-        int radius = g->a;
-
-        int x = area.x1 + g->w / 2;
-        int y = area.y1 + g->h / 2;
-
-        p.RawRect(x - radius, y - radius,
-                  radius * 2, radius * 2,
-                  g->b == 2 ? 0x95DCCB : SKY,
-                  radius);
-
-        int inner = Larger(4, radius - 6);
-
-        p.RawRect(x - inner, y - inner,
-                  inner * 2, inner * 2,
-                  g->b == 2 ? 0xD9F5EB : 0xDAF0FF,
-                  inner);
-
-        p.RawRect(x - 5, y - 5, 10, 10, WHITE, 5);
-        break;
-    }
 
     case GRAPH_CARD_BACK:
         p.Rect(7, 7, 50, 50, BLUE, 10);
@@ -7103,6 +7549,10 @@ static void GraphicEvent(lv_event_t* e) {
 
     case GRAPH_BEAT_RINGS:
         DrawBeatRings(p, g->a, g->b, g->c);
+        break;
+
+    case GRAPH_GIRL:
+        DrawGirlScene(p, g->w, g->h, g->a, g->b);
         break;
 
     default:
@@ -7563,19 +8013,21 @@ static void RenderTimer(int64_t now, bool is_tomato) {
 
     Header(is_tomato ? TOMATO : COUNTDOWN, title);
 
-    ui.art[1].Icon(36, 28, 56,
-                   is_tomato ? TOMATO : COUNTDOWN,
-                   is_tomato
-                       ? (100 - percent) * 360 / 100
-                       : percent);
+    const int param = percent +
+        (timer.finished ? 1000 : 0) +
+        (is_tomato && tomato_rest ? 2000 : 0) +
+        (timer.running ? 4000 : 0);
+    ui.art[1].Put(0, 26, 128, 68, GRAPH_GIRL,
+                  is_tomato ? GS_TOMATO : GS_COUNTDOWN, param,
+                  static_cast<int>((now / 50) % 100000));
 
     char text[24];
 
     FormatTimer(text, sizeof(text), left);
 
-    Number(text, 85, 3, is_tomato ? RED : BLUE);
+    Number(text, 96, 3, is_tomato ? RED : BLUE);
 
-    Progress(120, percent, is_tomato ? RED : BLUE);
+    Progress(126, percent, is_tomato ? RED : BLUE);
 
     if (is_tomato) {
         Footer(timer.finished ? "#下一轮 ↑重置" : "#启停 ↑重置");
@@ -7588,7 +8040,7 @@ static void RenderTimer(int64_t now, bool is_tomato) {
 // 时钟
 // -----------------------------------------------------------------------------
 
-static void RenderClock() {
+static void RenderClock(int64_t now) {
     Header(CLOCK_PAGE, "时钟");
 
     const TimeZoneEntry& zone =
@@ -7599,13 +8051,11 @@ static void RenderClock() {
     FormatZoneOffset(offset, sizeof(offset), zone.offset_minutes);
 
     if (!clock_data.zoned_valid) {
-        ui.text[1].Fit(0, 33, 128, 26, zone.name, INK);
-        ui.text[2].Fit(0, 60, 128, 24, offset, BLUE);
-
-        Number("--:--:--", 89, 3, MUTED);
-
-        ui.text[3].Put(0, 123, 128, 27,
-                       "尚未校时", MUTED);
+        ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_CLOCK, -1,
+                      static_cast<int>((now / 50) % 100000));
+        ui.text[1].Fit(0, 92, 128, 22, zone.name, INK);
+        Number("--:--:--", 112, 2, MUTED);
+        Footer("尚未校时");
         return;
     }
 
@@ -7614,27 +8064,24 @@ static void RenderClock() {
     int seconds =
         t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
 
-    ui.art[1].Icon(3, 27, 55, CLOCK_PAGE, seconds);
-
-    ui.text[1].Fit(58, 29, 68, 25, zone.name, INK);
-    ui.text[2].Fit(57, 54, 70, 24, offset, BLUE);
+    ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_CLOCK, seconds,
+                  static_cast<int>((now / 50) % 100000));
 
     char time_text[32];
-    char date_text[40];
+    char date_text[64];
 
     snprintf(time_text, sizeof(time_text),
              "%02d:%02d:%02d",
              t.tm_hour, t.tm_min, t.tm_sec);
 
     snprintf(date_text, sizeof(date_text),
-             "%04d-%02d-%02d",
-             t.tm_year + 1900,
-             t.tm_mon + 1,
-             t.tm_mday);
+             "%s %s %04d-%02d-%02d",
+             zone.name, offset,
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
 
-    Number(time_text, 85, 3, INK);
+    Number(time_text, 92, 3, INK);
 
-    ui.text[3].Fit(0, 113, 128, 23, date_text, BLUE);
+    ui.text[1].Fit(0, 119, 128, 18, date_text, BLUE);
 
     Footer(weekday_names[Clamp(t.tm_wday, 0, 6)]);
 }
@@ -7656,79 +8103,42 @@ static void RenderWeather(int64_t now) {
 
     const char* condition = WeatherName(cache.code);
 
+    const int param = weather_loading ? 1
+        : cache.temperature == -999 ? 0
+        : cache.code + 2;
+    ui.art[1].Put(0, 25, 128, 62, GRAPH_GIRL, GS_WEATHER, param,
+                  static_cast<int>((now / 50) % 100000));
+
     if (weather_loading) {
-        ui.text[1].Put(0, 29, 128, 30,
-                       "获取中", BLUE);
-
-        int phase = static_cast<int>((now / 250) % 3);
-
-        for (int i = 0; i < 3; ++i) {
-            ui.box[3 + i].Put(51 + i * 10,
-                              60, 6, 6,
-                              i == phase ? BLUE : LINE, 3);
-        }
+        ui.text[1].Put(0, 88, 128, 24, "获取中", BLUE);
     } else if (cache.temperature == -999) {
-        ui.text[1].Put(0, 30, 128, 34,
-                       "暂无数据", MUTED);
+        ui.text[1].Put(0, 88, 128, 24, "暂无数据", MUTED);
     } else {
-        int phase = static_cast<int>((now / 400) % 6) * 5;
-
-        if (condition) {
-            ui.art[1].Icon(3, 26, 43,
-                           WEATHER, cache.code, phase);
-        }
-
-        ui.text[1].Fit(47, 25, 79, 22,
-                       condition ? condition : "暂无数据",
-                       INK);
-
-        char temp[24];
-
-        snprintf(temp, sizeof(temp), "%d", cache.temperature);
-
-        int number_width = Clamp(MeasureText(temp), 10, 46);
-
-        int start_x = 47 + (79 - number_width - 20) / 2;
-
-        ui.text[2].Fit(start_x, 46,
-                       number_width + 2, 23, temp, BLUE);
-
-        ui.art[2].Put(start_x + number_width + 3,
-                      48, 18, 18, GRAPH_CELSIUS);
+        char line[64];
+        snprintf(line, sizeof(line), "%s %d",
+                 condition ? condition : "暂无数据",
+                 cache.temperature);
+        int number_width = Clamp(MeasureText(line), 20, 90);
+        int start_x = (128 - number_width - 18) / 2;
+        ui.text[1].Fit(start_x, 88, number_width + 2, 24,
+                       line, INK);
+        ui.art[2].Put(start_x + number_width + 3, 91, 18, 18,
+                      GRAPH_CELSIUS);
     }
-
-    ui.box[2].Put(6, 69, 116, 1, LINE);
-
-    char city_time_name[48];
-
-    snprintf(city_time_name, sizeof(city_time_name),
-             "%s时间", city.name);
-
-    ui.text[3].Fit(1, 70, 126, 22, city_time_name, BLUE);
 
     struct tm local{};
 
     if (CityTime(city, clock_data.epoch, local)) {
-        char date[40];
-        char time_week[48];
-
-        snprintf(date, sizeof(date),
-                 "%04d-%02d-%02d",
-                 local.tm_year + 1900,
-                 local.tm_mon + 1,
-                 local.tm_mday);
+        char time_week[64];
 
         snprintf(time_week, sizeof(time_week),
-                 "%02d:%02d %s",
-                 local.tm_hour,
-                 local.tm_min,
+                 "%s时间 %02d:%02d %s",
+                 city.name, local.tm_hour, local.tm_min,
                  weekday_names[Clamp(local.tm_wday, 0, 6)]);
 
-        ui.text[4].Fit(1, 92, 126, 22, date, INK);
-        ui.text[5].Fit(1, 114, 126, 22, time_week, INK);
+        ui.text[3].Fit(1, 113, 126, 22, time_week, BLUE);
     } else {
-        ui.text[4].Put(0, 98, 128, 30,
-                       "尚未校时", MUTED);
+        ui.text[3].Put(0, 113, 128, 22, "尚未校时", MUTED);
     }
 
     Footer("↑↓城市 #刷新");
@@ -7859,80 +8269,18 @@ static void RenderDice(int64_t now) {
 }
 
 // -----------------------------------------------------------------------------
-// 打地鼠
-// -----------------------------------------------------------------------------
-
-static void RenderMole(int64_t now) {
-    char title[48];
-
-    if (mole_running) {
-        int sec =
-            static_cast<int>((mole_end - now + 999) / 1000);
-
-        sec = Larger(0, sec);
-
-        snprintf(title, sizeof(title), "%d分 %d秒",
-                 mole_score, sec);
-    } else if (mole_finished) {
-        snprintf(title, sizeof(title), "得分%d", mole_score);
-    } else {
-        snprintf(title, sizeof(title), "打地鼠");
-    }
-
-    Header(MOLE, title);
-
-    for (int i = 0; i < 9; ++i) {
-        int x = 12 + (i % 3) * 35;
-        int y = 28 + (i / 3) * 35;
-
-        bool chosen = i == mole_pos;
-
-        ui.box[2 + i].Put(x, y, 33, 33,
-                          chosen ? LIGHT : WHITE,
-                          7,
-                          chosen ? BLUE : LINE,
-                          chosen ? 2 : 1);
-
-        int lift = 0;
-
-        if (mole_running && i == mole_target) {
-            int entered =
-                static_cast<int>(now - mole_since);
-
-            int remaining =
-                static_cast<int>(mole_next - now);
-
-            lift = Clamp(entered * 24 / 200, 0, 24);
-
-            if (remaining < 150) {
-                lift = Smaller(
-                    lift,
-                    Clamp(remaining * 24 / 150, 0, 24));
-            }
-        } else if (!mole_running && i == 4) {
-            lift = 24;
-        }
-
-        ui.art[1 + i].Icon(x + 2, y + 2, 29, MOLE, lift);
-    }
-
-    Footer(mole_running ? "↑↓选择 #打" : "#开始游戏");
-}
-
-// -----------------------------------------------------------------------------
 // 喝水提醒
 // -----------------------------------------------------------------------------
 
 static void RenderWater(int64_t now) {
     Header(WATER, pref.water ? "提醒已开" : "提醒已关");
 
-    int wave = static_cast<int>((now / 120) % 12);
-
-    if (wave > 6) wave = 12 - wave;
-
-    int level = pref.water ? 65 + wave * 2 : 20;
-
-    ui.art[1].Icon(30, 27, 68, WATER, level);
+    const int param = pref.water
+        ? 1 + Clamp(static_cast<int>(
+                (water_due - now + 59999) / 60000), 0, 999)
+        : 0;
+    ui.art[1].Put(0, 26, 128, 74, GRAPH_GIRL, GS_WATER, param,
+                  static_cast<int>((now / 50) % 100000));
 
     char text[48];
 
@@ -7947,7 +8295,7 @@ static void RenderWater(int64_t now) {
         snprintf(text, sizeof(text), "间隔45分钟");
     }
 
-    ui.text[1].Put(0, 101, 128, 25, text, BLUE);
+    ui.text[1].Put(0, 104, 128, 25, text, BLUE);
 
     Footer("↓开关 #已喝");
 }
@@ -7961,16 +8309,18 @@ static void RenderStopwatch(int64_t now) {
 
     int64_t elapsed = stopwatch.Value(now);
 
-    int degree =
-        static_cast<int>((elapsed % 60000) * 360 / 60000);
-
-    ui.art[1].Icon(38, 27, 52, STOPWATCH, degree);
+    const int param =
+        static_cast<int>((elapsed / 100) % 100000) +
+        (stopwatch.running ? 100000 : 0);
+    ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_STOPWATCH,
+                  param,
+                  static_cast<int>((now / 50) % 100000));
 
     char time_text[32];
 
     FormatStopwatch(time_text, sizeof(time_text), elapsed);
 
-    Number(time_text, 81, 3, stopwatch.running ? GREEN : INK);
+    Number(time_text, 92, 3, stopwatch.running ? GREEN : INK);
 
     char lap_text[48];
 
@@ -7987,71 +8337,18 @@ static void RenderStopwatch(int64_t now) {
         snprintf(lap_text, sizeof(lap_text), "#启停");
     }
 
-    ui.text[1].Put(0, 110, 128, 24, lap_text, MUTED);
+    ui.text[1].Put(0, 119, 128, 18, lap_text, MUTED);
 
     Footer("↑清零 ↓记圈");
-}
-
-// -----------------------------------------------------------------------------
-// 呼吸放松
-// -----------------------------------------------------------------------------
-
-static void RenderBreath(int64_t now) {
-    Header(BREATH, "呼吸放松");
-
-    int t = static_cast<int>((now - breath_start) % 14000);
-
-    int radius = 15;
-    int seconds = 0;
-    int phase = 0;
-
-    const char* name = "";
-
-    if (t < 4000) {
-        phase = 0;
-        name = "吸气";
-
-        radius = 15 + t * 25 / 4000;
-        seconds = (4000 - t + 999) / 1000;
-    } else if (t < 6000) {
-        phase = 1;
-        name = "屏息";
-
-        radius = 40;
-        seconds = (6000 - t + 999) / 1000;
-    } else if (t < 12000) {
-        phase = 2;
-        name = "呼气";
-
-        radius = 40 - (t - 6000) * 25 / 6000;
-        seconds = (12000 - t + 999) / 1000;
-    } else {
-        phase = 3;
-        name = "放松";
-
-        radius = 15;
-        seconds = (14000 - t + 999) / 1000;
-    }
-
-    ui.art[1].Put(22, 28, 84, 84,
-                  GRAPH_BREATH, radius, phase);
-
-    char text[40];
-
-    snprintf(text, sizeof(text), "%s %d秒", name, seconds);
-
-    ui.text[1].Put(0, 112, 128, 23, text, INK);
-
-    Footer("#重新开始");
 }
 
 // -----------------------------------------------------------------------------
 // 记忆翻牌
 // -----------------------------------------------------------------------------
 
-static void RenderMemory() {
+static void RenderMemory(int64_t now) {
     static const int symbols[] = {
-        HONEY, TOMATO, BREATH, DICE
+        TOMATO, DICE, WATER, MOKUGYO
     };
 
     char title[48];
@@ -8063,9 +8360,15 @@ static void RenderMemory() {
 
     Header(MEMORY, title);
 
+    const int param = memory.pairs +
+        (memory.hide_at ? 100 : 0) +
+        (memory.first >= 0 ? 200 : 0);
+    ui.art[1].Put(0, 26, 128, 38, GRAPH_GIRL, GS_MEMORY, param,
+                  static_cast<int>((now / 50) % 100000));
+
     for (int i = 0; i < 8; ++i) {
         int x = 3 + (i % 4) * 31;
-        int y = 31 + (i / 4) * 50;
+        int y = 66 + (i / 4) * 34;
 
         int progress = memory.flip[i];
         int width = 27;
@@ -8084,21 +8387,22 @@ static void RenderMemory() {
 
         int bx = x + (27 - width) / 2;
 
-        ui.box[2 + i].Put(bx, y, width, 45,
+        ui.box[2 + i].Put(bx, y, width, 32,
                           background, 6,
                           chosen ? PINK :
                           memory.matched[i] ? GREEN : BLUE,
                           chosen ? 2 : 1);
 
         if (width >= 13) {
-            int size = Smaller(23, width - 2);
+            int size = Smaller(21, width - 2);
 
             int ax = x + (27 - size) / 2;
-            int ay = y + (45 - size) / 2;
+            int ay = y + (32 - size) / 2;
 
-            ui.art[1 + i].Icon(
+            ui.art[2 + i].Icon(
                 ax, ay, size,
-                front ? symbols[memory.cards[i]] : GRAPH_CARD_BACK);
+                front ? symbols[memory.cards[i]]
+                      : GRAPH_CARD_BACK);
         }
     }
 
@@ -8175,21 +8479,18 @@ static void RenderSnake() {
 static void RenderWood(int64_t now) {
     Header(MOKUGYO, "敲木鱼");
 
+    ui.art[1].Put(0, 26, 128, 70, GRAPH_GIRL, GS_WOOD,
+                  wood_count % 10000,
+                  static_cast<int>((now / 50) % 100000));
+
     int elapsed = static_cast<int>(now - wood_hit);
-    int hit = 0;
-
-    if (elapsed >= 0 && elapsed < 100)
-        hit = elapsed * 12 / 100;
-    else if (elapsed >= 100 && elapsed < 250)
-        hit = (250 - elapsed) * 12 / 150;
-
-    ui.art[1].Icon(27, 27, 74, MOKUGYO, hit);
 
     char text[32];
 
     snprintf(text, sizeof(text), "%d", wood_count);
 
-    Number(text, 103, 3, hit > 0 ? ORANGE : BROWN);
+    Number(text, 98, 3,
+           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN);
 
     Footer("#敲击 ↑清零");
 }
@@ -8198,23 +8499,23 @@ static void RenderWood(int64_t now) {
 // 闹钟
 // -----------------------------------------------------------------------------
 
-static void RenderAlarm() {
+static void RenderAlarm(int64_t now) {
     Header(ALARM, pref.alarm ? "闹钟已开" : "闹钟已关");
 
-    int seconds =
-        pref.alarm_hour * 3600 + pref.alarm_minute * 60;
-
-    ui.art[1].Icon(37, 27, 54, ALARM, seconds);
+    const int param = pref.alarm_hour * 60 + pref.alarm_minute +
+        (pref.alarm ? 2000 : 0);
+    ui.art[1].Put(0, 26, 128, 62, GRAPH_GIRL, GS_ALARM, param,
+                  static_cast<int>((now / 50) % 100000));
 
     char text[24];
 
     snprintf(text, sizeof(text), "%02d:%02d",
              pref.alarm_hour, pref.alarm_minute);
 
-    Number(text, 82, 4, INK, alarm_field);
+    Number(text, 90, 4, INK, alarm_field);
 
     ui.box[4].Put(alarm_field == 0 ? 14 : 70,
-                  122, 44, 4, PINK, 2);
+                  128, 44, 4, PINK, 2);
 
     Footer("↑↓调整 #切换");
 }
@@ -8223,7 +8524,7 @@ static void RenderAlarm() {
 // 日历
 // -----------------------------------------------------------------------------
 
-static void RenderCalendar() {
+static void RenderCalendar(int64_t now) {
     int year = calendar_month / 12;
     int month = calendar_month % 12 + 1;
 
@@ -8232,16 +8533,6 @@ static void RenderCalendar() {
     snprintf(text, sizeof(text), "%04d-%02d", year, month);
 
     Header(CALENDAR, text);
-
-    static const char* const week[] = {
-        "日", "一", "二", "三", "四", "五", "六"
-    };
-
-    for (int i = 0; i < 7; ++i) {
-        ui.text[1 + i].Put(1 + i * 18, 26, 18, 22,
-                           week[i],
-                           i == 0 || i == 6 ? PINK : MUTED);
-    }
 
     int today = 0;
 
@@ -8252,7 +8543,21 @@ static void RenderCalendar() {
         today = clock_data.value.tm_mday;
     }
 
-    ui.art[1].Put(1, 49, 126, 108,
+    ui.art[1].Put(0, 26, 128, 36, GRAPH_GIRL, GS_CALENDAR,
+                  month * 32 + today,
+                  static_cast<int>((now / 50) % 100000));
+
+    static const char* const week[] = {
+        "日", "一", "二", "三", "四", "五", "六"
+    };
+
+    for (int i = 0; i < 7; ++i) {
+        ui.text[1 + i].Put(8 + i * 16, 62, 16, 16,
+                           week[i],
+                           i == 0 || i == 6 ? PINK : MUTED);
+    }
+
+    ui.art[2].Put(8, 78, 112, 78,
                   GRAPH_MONTH, year, month, today);
 }
 
@@ -8263,14 +8568,11 @@ static void RenderCalendar() {
 static void RenderCounter(int64_t now) {
     Header(COUNTER, "计数器");
 
+    ui.art[1].Put(0, 26, 128, 66, GRAPH_GIRL, GS_COUNTER,
+                  pref.counter % 10000,
+                  static_cast<int>((now / 50) % 100000));
+
     int64_t elapsed = now - counter_changed;
-
-    int size =
-        elapsed >= 0 && elapsed < 150 ? 62 : 56;
-
-    ui.art[1].Icon((128 - size) / 2,
-                   28 + (62 - size) / 2,
-                   size, COUNTER);
 
     char text[32];
 
@@ -8549,7 +8851,7 @@ static void RenderAbout() {
     ui.art[1].Icon(39, 29, 50, SETTINGS_PAGE);
 
     ui.text[1].Put(0, 81, 128, 24,
-                   "版本 v21", BLUE);
+                   "版本 v28", BLUE);
 
     ui.text[2].Put(0, 106, 128, 24,
                    "128x160", INK);
@@ -8583,7 +8885,7 @@ static void RenderPage(int64_t now) {
         break;
 
     case CLOCK_PAGE:
-        RenderClock();
+        RenderClock(now);
         break;
 
     case WEATHER:
@@ -8598,10 +8900,6 @@ static void RenderPage(int64_t now) {
         RenderDice(now);
         break;
 
-    case MOLE:
-        RenderMole(now);
-        break;
-
     case WATER:
         RenderWater(now);
         break;
@@ -8614,12 +8912,8 @@ static void RenderPage(int64_t now) {
         RenderTimer(now, false);
         break;
 
-    case BREATH:
-        RenderBreath(now);
-        break;
-
     case MEMORY:
-        RenderMemory();
+        RenderMemory(now);
         break;
 
     case SNAKE:
@@ -8631,11 +8925,11 @@ static void RenderPage(int64_t now) {
         break;
 
     case ALARM:
-        RenderAlarm();
+        RenderAlarm(now);
         break;
 
     case CALENDAR:
-        RenderCalendar();
+        RenderCalendar(now);
         break;
 
     case COUNTER:
@@ -8662,8 +8956,6 @@ static void RenderPage(int64_t now) {
         RenderReboot();
         break;
 
-    case HONEY:
-        break;
     }
 
     ui.Finish();
@@ -8681,18 +8973,35 @@ static void RenderNotice(int64_t now) {
 
     ui.ShowPopup(true);
 
+    if (notice == NOTICE_WATER) {
+        // v28: full-screen, she stays exactly where she is on the
+        // home screen (124x124 at x=2,y=2) and the cup eases up to
+        // her mouth -- same GS_WATER drinking animation as the app,
+        // no jump cut to a different picture.
+        lv_obj_set_pos(ui.popup, 0, 0);
+        lv_obj_set_size(ui.popup, 128, 160);
+        ui.popup_bg.Put(0, 0, 128, 160, WHITE);
+        ui.popup_icon.Put(0, 0, 128, 126, GRAPH_GIRL,
+                          GS_WATER_HOME, 1,
+                          static_cast<int>((now / 50) % 100000));
+        ui.popup_title.Put(2, 126, 124, 18, "该喝水了", INK);
+        ui.popup_info.Put(2, 144, 124, 16, "#已喝 ↑延后", BLUE);
+        ui.popup_bg.Finish();
+        ui.popup_icon.Finish();
+        ui.popup_title.Finish();
+        ui.popup_info.Finish();
+        return;
+    }
+
+    lv_obj_set_pos(ui.popup, 4, 29);
+    lv_obj_set_size(ui.popup, 120, 102);
+
     int icon = ALARM;
 
     const char* title = "";
     const char* help = "#知道了";
 
     switch (notice) {
-    case NOTICE_WATER:
-        icon = WATER;
-        title = "该喝水了";
-        help = "#已喝 ↑延后";
-        break;
-
     case NOTICE_ALARM:
         icon = ALARM;
         title = "闹钟响了";
@@ -8794,7 +9103,6 @@ static void EnterMenu(int64_t now) {
 
     setting_edit = false;
     leaving = false;
-    launch_game = false;
 
 #if HAJIMI_APPS_ANIMATOR
     animator.Reset();
@@ -8802,15 +9110,12 @@ static void EnterMenu(int64_t now) {
 }
 
 static void FinishExit() {
-    bool game = launch_game;
-
-    launch_game = false;
+    const bool game = false;  // v28: honey game unreachable, no entry
     leaving = false;
     inside = false;
 
     beat.Start(false, esp_timer_get_time());
 
-    mole_running = false;
     snake.running = false;
     dice_rolling = false;
     setting_edit = false;
@@ -8839,27 +9144,11 @@ static void FinishExit() {
         display->SetEmotion("neutral_2");  // v21 waiting pose
 #endif
 
-    // 仅通过菜单选择接蜂蜜并确认后进入游戏。
-    if (game && !IsGameActive()) {
-        if (IsLocalSongPlaying()) {
-            StopLocalSong();
-            local_song_started = false;
-        }
-
-        ToggleGame();
-
-        clear_home = true;
-    }
 }
 
 static void StartApp(int index, int64_t now) {
     if (index < 0 || index >= ITEM_COUNT) return;
 
-    if (index == HONEY) {
-        launch_game = true;
-        leaving = true;
-        return;
-    }
 
     current = static_cast<App>(index);
     selection_time = now;
@@ -8883,18 +9172,6 @@ static void StartApp(int index, int64_t now) {
         dice_result = 0;
         dice_display = 1;
         dice_rolling = false;
-        break;
-
-    case MOLE:
-        mole_running = false;
-        mole_finished = false;
-        mole_pos = 4;
-        mole_target = 4;
-        mole_score = 0;
-        break;
-
-    case BREATH:
-        breath_start = now;
         break;
 
     case MEMORY:
@@ -8965,9 +9242,6 @@ static void BackAction(int64_t now) {
 
     if (current == DICE)
         dice_rolling = false;
-
-    if (current == MOLE)
-        mole_running = false;
 
     if (current == SNAKE)
         snake.running = false;
@@ -9072,24 +9346,6 @@ static void PrimaryAction(int64_t now) {
         StartDice(now);
         break;
 
-    case MOLE:
-        if (!mole_running) {
-            mole_running = true;
-            mole_finished = false;
-            mole_score = 0;
-            mole_end = now + 30000;
-
-            NewMole(now);
-        } else if (mole_pos == mole_target) {
-            ++mole_score;
-            sound_request = true;
-
-            NewMole(now);
-        } else if (mole_score > 0) {
-            --mole_score;
-        }
-        break;
-
     case WATER:
         AckWater(true, now);
         break;
@@ -9100,10 +9356,6 @@ static void PrimaryAction(int64_t now) {
 
     case COUNTDOWN:
         countdown.Toggle(now);
-        break;
-
-    case BREATH:
-        breath_start = now;
         break;
 
     case MEMORY:
@@ -9133,6 +9385,7 @@ static void PrimaryAction(int64_t now) {
 
     case CALENDAR:
         CalendarToday();
+        calendar_changed_at = now;
         break;
 
     case COUNTER:
@@ -9176,8 +9429,6 @@ static void PrimaryAction(int64_t now) {
         restart_request = true;
         break;
 
-    case HONEY:
-        break;
     }
 }
 
@@ -9231,10 +9482,6 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
             dice_mode = Wrap(dice_mode + menu_step, 3);
             dice_result = 0;
         }
-        break;
-
-    case MOLE:
-        mole_pos = Wrap(mole_pos + menu_step, 9);
         break;
 
     case WATER:
@@ -9305,6 +9552,7 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
             Clamp(calendar_month + menu_step,
                   2000 * 12,
                   2099 * 12 + 11);
+        calendar_changed_at = now;
         break;
 
     case COUNTER: {
@@ -9356,10 +9604,8 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         break;
 
     case CLOCK_PAGE:
-    case BREATH:
     case ABOUT_PAGE:
     case REBOOT_PAGE:
-    case HONEY:
         break;
     }
 }

@@ -1,7 +1,7 @@
 #pragma once
 namespace hajimi {
 // v15 app modes behind the * long-press menu. Dialogue keys unchanged:
-// up/down = volume, # = stop + re-listen, * short = honey game (v14),
+// up/down = volume, # = stop + re-listen, * short/long = app menu (v28: honey game removed),
 // * long (600ms) = this menu. In app modes up/down/#/* are routed here
 // and never touch volume or HajimiResetChat.
 bool IsAppsActive();
