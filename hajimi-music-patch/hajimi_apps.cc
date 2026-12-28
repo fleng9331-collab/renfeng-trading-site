@@ -6378,6 +6378,22 @@ static inline float HjSmooth(float a, float b, float y) {
 }
 
 static void HjRenderPose(int progress, int beatIndex, int pulse) {
+    // v33: LVGL redraws in strips; identical params within one
+    // frame must not re-render the 96x96 pose per strip.
+    static int last_progress = -9999;
+    static int last_beat = -9999;
+    static int last_pulse = -9999;
+    static int64_t last_idle_ms = -1;
+    const int64_t idle_ms =
+        beatIndex < 0 ? esp_timer_get_time() / 100000 : -1;
+    if (progress == last_progress && beatIndex == last_beat &&
+        pulse == last_pulse && idle_ms == last_idle_ms &&
+        kHjImageReady)
+        return;
+    last_progress = progress;
+    last_beat = beatIndex;
+    last_pulse = pulse;
+    last_idle_ms = idle_ms;
     float cycle;
 
     if (beatIndex < 0) {
@@ -6753,19 +6769,71 @@ static bool PoseDecode(int pose, const uint16_t** out_src,
     return true;
 }
 
+// v33 render cache: LVGL calls the draw callback once per
+// horizontal strip (upstream draw buffer is width*20 px), so v32
+// re-ran the full 16-tap cubic resample ~6x per frame at 20fps
+// (~120 full renders/s) -- the visible top-to-bottom laggy
+// refresh. Cache the rendered canvas keyed by quantized
+// pose/size/rot/squash/bob/bg; strips and unchanged frames hit
+// the cache and only blit.
+struct PoseRenderSlot {
+    int pose = -1;
+    int size = 0;
+    int rot_q = 0;
+    int squash_q = 0;
+    int bob_q = 0;
+    uint32_t bg = 0;
+    uint16_t* buf = nullptr;
+};
+static PoseRenderSlot kPoseRenderCache[2];
+static int kPoseRenderNext = 0;
+
 static void PoseRender(int pose, int size, float rot_deg,
                        float scale_y, float bob_px, uint32_t bg) {
     size = Clamp(size, 16, 124);
     rot_deg *= 0.45f;
     scale_y = 1.0f + (scale_y - 1.0f) * 0.4f;
     bob_px = floorf(bob_px + 0.5f);
+    // Quantize motion so slow sway reuses cached renders.
+    const int rot_q = static_cast<int>(floorf(rot_deg * 2.0f + 0.5f));
+    const int squash_q =
+        static_cast<int>(floorf(scale_y * 200.0f + 0.5f));
+    const int bob_q = static_cast<int>(bob_px);
+    rot_deg = rot_q * 0.5f;
+    scale_y = squash_q / 200.0f;
+    for (auto& slot : kPoseRenderCache) {
+        if (slot.buf && slot.pose == pose && slot.size == size &&
+            slot.rot_q == rot_q && slot.squash_q == squash_q &&
+            slot.bob_q == bob_q && slot.bg == bg) {
+            kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+            kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
+            kGirlImage.header.w = size;
+            kGirlImage.header.h = size;
+            kGirlImage.header.stride = size * 2;
+            kGirlImage.data_size = size * size * 2;
+            kGirlImage.data =
+                reinterpret_cast<const uint8_t*>(slot.buf);
+            return;
+        }
+    }
+    PoseRenderSlot& slot = kPoseRenderCache[kPoseRenderNext];
+    kPoseRenderNext ^= 1;
+    if (!slot.buf) {
+        slot.buf = static_cast<uint16_t*>(heap_caps_malloc(
+            124 * 124 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!slot.buf)
+            slot.buf = static_cast<uint16_t*>(
+                malloc(124 * 124 * 2));
+    }
+    uint16_t* canvas = slot.buf ? slot.buf : kGirlCanvas;
     const int S = kPoseSize;
     const uint16_t* src = nullptr;
     const uint8_t* mask = nullptr;
     if (!PoseDecode(pose, &src, &mask)) {
         // allocation failure: blank canvas, never crash the app
         const uint16_t bg565 = GirlRgb565(bg);
-        for (int i = 0; i < size * size; ++i) kGirlCanvas[i] = bg565;
+        for (int i = 0; i < size * size; ++i) canvas[i] = bg565;
+        slot.pose = -1;
         kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
         kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
         kGirlImage.header.w = size;
@@ -6773,7 +6841,7 @@ static void PoseRender(int pose, int size, float rot_deg,
         kGirlImage.header.stride = size * 2;
         kGirlImage.data_size = size * size * 2;
         kGirlImage.data =
-            reinterpret_cast<const uint8_t*>(kGirlCanvas);
+            reinterpret_cast<const uint8_t*>(canvas);
         return;
     }
     const uint16_t bg565 = GirlRgb565(bg);
@@ -6783,32 +6851,38 @@ static void PoseRender(int pose, int size, float rot_deg,
     const float bgr = (bg565 >> 11) & 31;
     const float bgg = (bg565 >> 5) & 63;
     const float bgb = bg565 & 31;
+    // v33: hoist zoom/step out of the pixel loop (v32 divided
+    // twice per pixel) and step sx/sy incrementally.
+    const float zoom = fminf(1.10f, S / static_cast<float>(size));
+    const float step = (S / static_cast<float>(size)) / zoom;
     for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            float dx = x + 0.5f - cx;
-            float dy = (y + 0.5f - bob_px - cy) / scale_y;
-            float rx = dx * cs + dy * sn + cx;
-            float ry = -dx * sn + dy * cs + cy;
-            // adaptive centre zoom capped at native sampling: figure
-            // fills the frame like v30, but source is never stretched
-            // past 1:1 (124px source at 112px display = ~1.006 scale)
-            const float zoom = fminf(1.10f, S / static_cast<float>(size));
-            float sx = S * 0.5f + (rx - cx) * (S / static_cast<float>(size)) / zoom;
-            float sy = S * 0.53f + (ry - cy) * (S / static_cast<float>(size)) / zoom;
+        float dx = 0.5f - cx;
+        float dy = (y + 0.5f - bob_px - cy) / scale_y;
+        float rx = dx * cs + dy * sn + cx;
+        float ry = -dx * sn + dy * cs + cy;
+        float sx = S * 0.5f + (rx - cx) * step;
+        float sy = S * 0.53f + (ry - cy) * step;
+        const float dsx = cs * step;
+        const float dsy = -sn * step;
+        for (int x = 0; x < size; ++x, sx += dsx, sy += dsy) {
             if (sx < -2 || sy < -2 || sx > S + 1 || sy > S + 1) {
-                kGirlCanvas[y * size + x] = bg565;
+                canvas[y * size + x] = bg565;
                 continue;
             }
             int x0 = static_cast<int>(floorf(sx));
             int y0 = static_cast<int>(floorf(sy));
             float fx = sx - x0, fy = sy - y0;
+            float wx[4], wy[4];
+            for (int i = 0; i < 4; ++i) {
+                wx[i] = PoseCubic(fx - (i - 1));
+                wy[i] = PoseCubic(fy - (i - 1));
+            }
             float r = 0, g = 0, b = 0;
-            for (int j = -1; j < 3; ++j) {
-                float wy = PoseCubic(fy - j);
-                int yy = y0 + j;
-                for (int i = -1; i < 3; ++i) {
-                    float wgt = PoseCubic(fx - i) * wy;
-                    int xx = x0 + i;
+            for (int j = 0; j < 4; ++j) {
+                int yy = y0 + j - 1;
+                for (int i = 0; i < 4; ++i) {
+                    float wgt = wx[i] * wy[j];
+                    int xx = x0 + i - 1;
                     if (xx < 0 || yy < 0 || xx >= S || yy >= S) {
                         r += bgr * wgt; g += bgg * wgt; b += bgb * wgt;
                         continue;
@@ -6824,11 +6898,19 @@ static void PoseRender(int pose, int size, float rot_deg,
                     }
                 }
             }
-            kGirlCanvas[y * size + x] = static_cast<uint16_t>(
+            canvas[y * size + x] = static_cast<uint16_t>(
                 (Clamp(static_cast<int>(r + 0.5f), 0, 31) << 11) |
                 (Clamp(static_cast<int>(g + 0.5f), 0, 63) << 5) |
                 Clamp(static_cast<int>(b + 0.5f), 0, 31));
         }
+    }
+    if (slot.buf) {
+        slot.pose = pose;
+        slot.size = size;
+        slot.rot_q = rot_q;
+        slot.squash_q = squash_q;
+        slot.bob_q = bob_q;
+        slot.bg = bg;
     }
     kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
     kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -6837,7 +6919,7 @@ static void PoseRender(int pose, int size, float rot_deg,
     kGirlImage.header.stride = size * 2;
     kGirlImage.data_size = size * size * 2;
     kGirlImage.data =
-        reinterpret_cast<const uint8_t*>(kGirlCanvas);
+        reinterpret_cast<const uint8_t*>(canvas);
 }
 
 static float GirlEase(float t) {
@@ -6895,7 +6977,12 @@ static void GirlCup(const Pen& p, int cx, int cy, float tilt01,
 
 static void DrawGirlScene(const Pen& p, int w, int h,
                           int scene, int param) {
-    const int64_t now = esp_timer_get_time() / 1000;
+    // v33: quantize scene time to a 100ms grid. LVGL redraws the
+    // art object in horizontal strips (draw buffer is width*20),
+    // calling this once per strip; identical quantized time makes
+    // every strip compute the same pose and hit the render cache
+    // below instead of re-running the cubic resample per strip.
+    const int64_t now = (esp_timer_get_time() / 100000) * 100;
     const float sec = static_cast<float>(now % 120000) / 1000.0f;
     const float sway = sec * 6.2831853f / 4.4f;
     Pen px{p.layer, p.ox, p.oy, 64};  // exact-pixel pen
@@ -7801,6 +7888,22 @@ struct TextNode : Node {
 
         Put(nx, ny, nw, nh, s, c, 256, gap);
     }
+
+    // v33: guarantee the whole string fits nw px by scaling the
+    // label down when measured text is wider (letter-spacing
+    // shrink alone could not fit bottom hints like
+    // "#启停 ↑重置" into 62px; they overflowed off-screen).
+    void FitScale(int nx, int ny, int nw, int nh,
+                  const char* s, uint32_t c = INK) {
+        if (!s) s = "";
+        int measured = MeasureText(s);
+        int scale = 256;
+        if (measured > nw && measured > 0) {
+            scale = nw * 256 / measured;
+            if (scale < 140) scale = 140;
+        }
+        Put(nx, ny, nw, nh, s, c, scale, 0);
+    }
 };
 
 struct Graphic : Node {
@@ -8319,12 +8422,12 @@ static void Header(int icon, const char* title) {
 
     ui.art[0].Icon(3, 1, 24, icon);
 
-    ui.text[0].Put(29, 0, 97, 25, title, INK);
+    ui.text[0].FitScale(29, 0, 97, 25, title, INK);
 }
 
 static void Footer(const char* text) {
     ui.box[16].Put(0, 136, 128, 1, LINE);
-    ui.text[15].Put(0, 137, 128, 23, text, MUTED);
+    ui.text[15].FitScale(2, 137, 124, 23, text, MUTED);
 }
 
 static void Progress(int y, int percent, uint32_t color) {
@@ -8389,8 +8492,12 @@ static void FormatStopwatch(char* out, size_t size, int64_t ms) {
 static void RenderMenu(int64_t now) {
     int page = selected / PAGE_SIZE;
 
-    int elapsed =
-        Clamp(static_cast<int>(now - selection_time), 0, 300);
+    // v33: no selection zoom animation. It resized the icon and
+    // scaled the label every 50ms for 300ms, forcing repeated
+    // full-row redraws that flushed strip-by-strip (user saw
+    // top-to-bottom laggy refresh in the menu). Selection now
+    // redraws once, two rows only.
+    (void)now;
 
     for (int row = 0; row < PAGE_SIZE; ++row) {
         int index = page * PAGE_SIZE + row;
@@ -8401,27 +8508,7 @@ static void RenderMenu(int64_t now) {
 
         int y = 1 + row * 37;
 
-        int icon_size = 28;
-        int zoom = 256;
-
-        if (chosen) {
-            if (elapsed < 50) {
-                icon_size = 29;
-                zoom = 256;
-            } else if (elapsed < 100) {
-                icon_size = 32;
-                zoom = 270;
-            } else if (elapsed < 150) {
-                icon_size = 35;
-                zoom = 282;
-            } else if (elapsed < 200) {
-                icon_size = 34;
-                zoom = 268;
-            } else {
-                icon_size = 33;
-                zoom = 256;
-            }
-        }
+        const int icon_size = chosen ? 33 : 28;
 
         ui.box[row].Put(1, y, 126, 36,
                         chosen ? 0xCBE7FF : WHITE,
@@ -8437,11 +8524,9 @@ static void RenderMenu(int64_t now) {
 
         ui.art[row].Icon(x, iy, icon_size, index);
 
-        ui.text[row].Put(40, y + 1, 82, 34,
-                         names[index],
-                         chosen ? 0x173E67 : INK,
-                         zoom,
-                         chosen ? 1 : 0);
+        ui.text[row].FitScale(40, y + 1, 84, 34,
+                              names[index],
+                              chosen ? 0x173E67 : INK);
     }
 
     PageDots(page, PAGE_COUNT, 151);
@@ -8482,11 +8567,13 @@ static void RenderTimer(int64_t now, bool is_tomato) {
     if (is_tomato) {
         ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL,
                       GS_TOMATO, param,
-                      static_cast<int>((now / 50) % 100000));
-        Number(text, 122, 2, RED, -1, 34);
-        ui.text[15].Put(66, 121, 62, 20,
-                        timer.finished ? "#下一轮" : "#启停 ↑重置",
-                        MUTED);
+                      static_cast<int>((now / 100) % 100000));
+        // v33: two bottom rows, nothing shares a row / overflows.
+        Number(text, 119, 2, RED);
+        ui.text[15].FitScale(2, 139, 124, 20,
+                             timer.finished ? "#下一轮"
+                                            : "#启停 ↑重置",
+                             MUTED);
     } else {
         // v30 countdown redesign: no top white header bar, no
         // hourglass icon, no progress ring/bar. She fills the
@@ -8494,10 +8581,10 @@ static void RenderTimer(int64_t now, bool is_tomato) {
         // and key hint remain on the bottom line.
         ui.art[1].Put(0, 0, 128, 136, GRAPH_GIRL,
                       GS_COUNTDOWN, param,
-                      static_cast<int>((now / 50) % 100000));
+                      static_cast<int>((now / 100) % 100000));
         Number(timer.finished ? "00:00" : text, 139, 2, BLUE,
-               -1, 34);
-        ui.text[15].Put(66, 138, 62, 20,
+               -1, 30);
+        ui.text[15].FitScale(62, 138, 64, 20,
                         timer.finished ? "已完成 #重置"
                         : timer.running ? "#停止"
                                         : "↑↓ #启停",
@@ -8517,7 +8604,7 @@ static void RenderClock(int64_t now) {
 
     if (!clock_data.zoned_valid) {
         ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, -1,
-                      static_cast<int>((now / 50) % 100000));
+                      static_cast<int>((now / 100) % 100000));
         ui.text[1].Fit(0, 114, 128, 20, zone.name, INK);
         Number("--:--:--", 134, 2, MUTED);
         return;
@@ -8529,7 +8616,7 @@ static void RenderClock(int64_t now) {
         t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
 
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, seconds,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     char time_text[32];
     char date_text[64];
@@ -8567,7 +8654,7 @@ static void RenderWeather(int64_t now) {
         : cache.temperature == -999 ? 0
         : cache.code + 2;
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_WEATHER, param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     if (weather_loading) {
         ui.text[1].Put(0, 114, 128, 22, "获取中", BLUE);
@@ -8706,7 +8793,7 @@ static void RenderDice(int64_t now) {
     const int param = dice_mode * 100000 +
                       (shown > 0 ? shown : 0) * 10 + state;
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_DICE, param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     char text[24];
 
@@ -8715,8 +8802,8 @@ static void RenderDice(int64_t now) {
     else
         snprintf(text, sizeof(text), "%d", shown);
 
-    Number(text, 122, 2, dice_rolling ? ORANGE : BLUE, -1, 34);
-    ui.text[15].Put(66, 121, 62, 20, "↑↓切换 #抽取", MUTED);
+    Number(text, 119, 2, dice_rolling ? ORANGE : BLUE);
+    ui.text[15].FitScale(2, 139, 124, 20, "↑↓切换 #抽取", MUTED);
 }
 
 // ----------------------------------------------------------------------------
@@ -8730,7 +8817,7 @@ static void RenderWater(int64_t now) {
                 (water_due - now + 59999) / 60000), 0, 999)
         : 0;
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WATER, param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     char text[48];
 
@@ -8745,8 +8832,8 @@ static void RenderWater(int64_t now) {
         snprintf(text, sizeof(text), "间隔45分钟");
     }
 
-    ui.text[1].Put(0, 120, 84, 22, text, BLUE);
-    ui.text[15].Put(86, 121, 42, 20, "↓ #已喝", MUTED);
+    ui.text[1].FitScale(2, 119, 124, 20, text, BLUE);
+    ui.text[15].FitScale(2, 139, 124, 20, "↓ #已喝", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8762,7 +8849,7 @@ static void RenderStopwatch(int64_t now) {
         (stopwatch.running ? 100000 : 0);
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_STOPWATCH,
                   param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     char time_text[32];
 
@@ -8785,8 +8872,8 @@ static void RenderStopwatch(int64_t now) {
         snprintf(lap_text, sizeof(lap_text), "#启停");
     }
 
-    ui.text[1].Put(0, 141, 70, 18, lap_text, MUTED);
-    ui.text[15].Put(72, 141, 56, 18, "↑清零 ↓记圈", MUTED);
+    ui.text[1].FitScale(1, 141, 62, 18, lap_text, MUTED);
+    ui.text[15].FitScale(65, 141, 62, 18, "↑清零 ↓记圈", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8810,7 +8897,7 @@ static void RenderMemory(int64_t now) {
         (memory.hide_at ? 100 : 0) +
         (memory.first >= 0 ? 200 : 0);
     ui.art[1].Put(0, 0, 128, 56, GRAPH_GIRL, GS_MEMORY, param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     for (int i = 0; i < 8; ++i) {
         int x = 3 + (i % 4) * 31;
@@ -8926,7 +9013,7 @@ static void RenderWood(int64_t now) {
 
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WOOD,
                   wood_count % 10000,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     int elapsed = static_cast<int>(now - wood_hit);
 
@@ -8934,9 +9021,9 @@ static void RenderWood(int64_t now) {
 
     snprintf(text, sizeof(text), "%d", wood_count);
 
-    Number(text, 122, 2,
-           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN, -1, 34);
-    ui.text[15].Put(66, 121, 62, 20, "功德 #敲击", MUTED);
+    Number(text, 119, 2,
+           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN);
+    ui.text[15].FitScale(2, 139, 124, 20, "功德 #敲击", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8948,7 +9035,7 @@ static void RenderAlarm(int64_t now) {
     const int param = pref.alarm_hour * 60 + pref.alarm_minute +
         (pref.alarm ? 2000 : 0);
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_ALARM, param,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     char text[24];
 
@@ -8985,7 +9072,7 @@ static void RenderCalendar(int64_t now) {
 
     ui.art[1].Put(0, 0, 128, 54, GRAPH_GIRL, GS_CALENDAR,
                   month * 32 + today,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     static const char* const week[] = {
         "日", "一", "二", "三", "四", "五", "六"
@@ -9009,7 +9096,7 @@ static void RenderCounter(int64_t now) {
 
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_COUNTER,
                   pref.counter % 10000,
-                  static_cast<int>((now / 50) % 100000));
+                  static_cast<int>((now / 100) % 100000));
 
     int64_t elapsed = now - counter_changed;
 
@@ -9017,9 +9104,9 @@ static void RenderCounter(int64_t now) {
 
     snprintf(text, sizeof(text), "%d", pref.counter);
 
-    Number(text, 120, pref.counter < 10000 ? 3 : 2,
-           elapsed < 200 ? GREEN : BLUE, -1, 40);
-    ui.text[15].Put(80, 122, 48, 20, "↑↓加减", MUTED);
+    Number(text, 119, 2,
+           elapsed < 200 ? GREEN : BLUE);
+    ui.text[15].FitScale(2, 139, 124, 20, "↑↓加减", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -9029,7 +9116,7 @@ static void RenderCounter(int64_t now) {
 static void RenderSettings(int64_t now) {
     int page = setting_selected / PAGE_SIZE;
 
-    int angle = static_cast<int>((now / 180) % 9) * 5;
+    const int angle = 0;  // v33: static icon, no periodic redraw
 
     ui.box[0].Put(0, 0, 128, 35, WHITE);
 
@@ -9451,9 +9538,9 @@ static void RenderNotice(int64_t now) {
     lv_obj_set_size(ui.popup, 128, 160);
     ui.popup_bg.Put(0, 0, 128, 160, WHITE);
     ui.popup_icon.Put(0, 0, 128, 126, GRAPH_GIRL, scene, param,
-                      static_cast<int>((now / 50) % 100000));
-    ui.popup_title.Put(2, 126, 124, 18, title, INK);
-    ui.popup_info.Put(2, 144, 124, 16, help, BLUE);
+                      static_cast<int>((now / 100) % 100000));
+    ui.popup_title.FitScale(2, 126, 124, 18, title, INK);
+    ui.popup_info.FitScale(2, 144, 124, 16, help, BLUE);
     ui.popup_bg.Finish();
     ui.popup_icon.Finish();
     ui.popup_title.Finish();
