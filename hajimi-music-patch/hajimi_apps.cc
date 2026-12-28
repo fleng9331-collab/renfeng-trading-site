@@ -6792,6 +6792,10 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     int girl_size, girl_x, girl_y;
     if (home) {
         girl_size = 116; girl_x = 6; girl_y = 4;
+    } else if (scene == GS_COUNTDOWN && h > 100) {
+        // v30 countdown redesign: she fills the screen holding the
+        // hourglass; no header bar, no progress ring, no side prop.
+        girl_size = 124; girl_x = 2; girl_y = 4;
     } else if (strip) {
         girl_size = h - 2; girl_x = 3; girl_y = 1;
     } else {
@@ -7056,32 +7060,27 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                           lit ? RED : LINE);
             }
         } else {
-            // she holds/flips the hourglass herself; right side
-            // shows progress dots + falling sand beside her
-            for (int i = 0; i < 12; ++i) {
-                const float ang =
-                    (i * 30 - 90) * 3.14159265f / 180.0f;
-                const int dx = pcx + static_cast<int>(
-                    cosf(ang) * 20.0f);
-                const int dy = pcy + static_cast<int>(
-                    sinf(ang) * 20.0f);
-                const bool lit = (100 - percent) * 12 / 100 > i;
-                px.Circle(dx, dy, lit ? 3 : 2,
-                          lit ? BLUE : LINE);
-            }
+            // v30: no progress ring. She holds the hourglass
+            // herself (left of frame); sand grains fall inside it
+            // while running, her tilt/flip motion is in pose rot.
             if (running && !finished) {
-                for (int i = 0; i < 3; ++i) {
+                const int hx = girl_x + girl_size * 24 / 100;
+                const int hy = girl_y + girl_size * 58 / 100;
+                for (int i = 0; i < 4; ++i) {
                     const float fall =
-                        fmodf(sec * 0.9f + i * 0.33f, 1.0f);
-                    px.Circle(pcx, pcy - 10 +
-                              static_cast<int>(fall * 20),
+                        fmodf(sec * 0.8f + i * 0.25f, 1.0f);
+                    px.Circle(hx, hy +
+                              static_cast<int>(fall * girl_size * 22 / 100),
                               1, GOLD);
                 }
+                GirlSparkle(px, girl_x + girl_size - 10, 16, 3, GOLD);
             }
         }
         if (finished) {
-            GirlHeart(px, pcx - 18, prop_y + 2, 6, PINK);
-            GirlHeart(px, pcx + 16, prop_y - 2, 5, RED);
+            GirlHeart(px, scene == GS_COUNTDOWN ? 18 : pcx - 18,
+                      scene == GS_COUNTDOWN ? 14 : prop_y + 2, 6, PINK);
+            GirlHeart(px, scene == GS_COUNTDOWN ? 108 : pcx + 16,
+                      scene == GS_COUNTDOWN ? 10 : prop_y - 2, 5, RED);
             GirlSparkle(px, girl_x + girl_size + 4, 12, 4, GOLD);
         } else if (rest) {
             GirlZzz(px, pcx + 14, prop_y + 4, 4, BLUE);
@@ -8322,28 +8321,38 @@ static void RenderTimer(int64_t now, bool is_tomato) {
         title = "倒计时";
     }
 
-    Header(is_tomato ? TOMATO : COUNTDOWN, title);
-
     const int param = percent +
         (timer.finished ? 1000 : 0) +
         (is_tomato && tomato_rest ? 2000 : 0) +
         (timer.running ? 4000 : 0);
-    ui.art[1].Put(0, 26, 128, 68, GRAPH_GIRL,
-                  is_tomato ? GS_TOMATO : GS_COUNTDOWN, param,
-                  static_cast<int>((now / 50) % 100000));
 
     char text[24];
 
     FormatTimer(text, sizeof(text), left);
 
-    Number(text, 96, 3, is_tomato ? RED : BLUE);
-
-    Progress(126, percent, is_tomato ? RED : BLUE);
-
     if (is_tomato) {
+        Header(TOMATO, title);
+        ui.art[1].Put(0, 26, 128, 68, GRAPH_GIRL,
+                      GS_TOMATO, param,
+                      static_cast<int>((now / 50) % 100000));
+        Number(text, 96, 3, RED);
+        Progress(126, percent, RED);
         Footer(timer.finished ? "#下一轮 ↑重置" : "#启停 ↑重置");
     } else {
-        Footer(timer.running ? "#停止计时" : "↑↓调分 #启停");
+        // v30 countdown redesign: no top white header bar, no
+        // hourglass icon, no progress ring/bar. She fills the
+        // screen holding the hourglass; only a small time readout
+        // and key hint remain on the bottom line.
+        ui.art[1].Put(0, 0, 128, 136, GRAPH_GIRL,
+                      GS_COUNTDOWN, param,
+                      static_cast<int>((now / 50) % 100000));
+        Number(timer.finished ? "00:00" : text, 139, 2, BLUE,
+               -1, 34);
+        ui.text[15].Put(66, 138, 62, 20,
+                        timer.finished ? "已完成 #重置"
+                        : timer.running ? "#停止"
+                                        : "↑↓ #启停",
+                        MUTED);
     }
 }
 
