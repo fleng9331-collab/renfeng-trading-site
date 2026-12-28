@@ -1504,6 +1504,7 @@ bool dice_rolling = false;
 int64_t dice_end = 0;
 int64_t dice_next = 0;
 
+int wood_count = 0;
 int64_t wood_hit = -1000;
 int64_t counter_changed = -1000;
 int64_t memory_match_at = -10000;
