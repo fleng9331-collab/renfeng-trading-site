@@ -1,5 +1,6 @@
 // hajimi_apps.cc
-// v30 sharper per-app pose animations (112px frames); v29 (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v31 sharpest per-app pose animations (124px frames, native-size
+// display, zoom capped at native sampling, damped rot/squash); v29 (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
@@ -69,7 +70,7 @@ constexpr int64_t WATER_INTERVAL = 45LL * MINUTE;
 constexpr int64_t WATER_SNOOZE = 10LL * MINUTE;
 constexpr int64_t WIFI_CACHE_MS = 1000LL;
 
-constexpr uint32_t BG       = 0xF6F8FC;
+constexpr uint32_t BG       = 0xE9F1FA;  // v31 slightly deeper for figure contrast
 constexpr uint32_t WHITE    = 0xFFFFFF;
 constexpr uint32_t INK      = 0x263D56;
 constexpr uint32_t MUTED    = 0x59708A;
@@ -6639,13 +6640,12 @@ static void GirlRender(int size, float head_deg, float bob_src,
 }
 
 
-// v30: render one 112x112 pose frame (same girl, per-app action) at
-// dest size with rotation (deg, around lower centre), squash
-// (scale_y), vertical bob in dest px. Catmull-Rom cubic sampling
-// (sharper than v29 bilinear), background from the packed flood-fill
-// mask. No crossfade: pose changes are masked by a brief squash dip
-// in DrawGirlScene. v29 was soft because 72px frames were resampled
-// every frame; 112px source + cubic + pre-sharpened frames fix that.
+// v31: render one 124x124 pose frame at dest size. Sharpness rules:
+// centre zoom capped so sampling never stretches past 1:1 (v30
+// stretched a 112px frame 1.10x), source is main-screen grade
+// rotation/squash damped to half (resampling is the blur source),
+// bob rounded to whole pixels so rows stay aligned. Catmull-Rom
+// cubic sampling, background from the packed flood-fill mask.
 static float PoseCubic(float t) {
     // Catmull-Rom kernel, t in [0,2)
     t = fabsf(t);
@@ -6656,6 +6656,9 @@ static float PoseCubic(float t) {
 static void PoseRender(int pose, int size, float rot_deg,
                        float scale_y, float bob_px, uint32_t bg) {
     size = Clamp(size, 16, 124);
+    rot_deg *= 0.45f;
+    scale_y = 1.0f + (scale_y - 1.0f) * 0.4f;
+    bob_px = floorf(bob_px + 0.5f);
     const int S = kPoseSize;
     const uint16_t* src = kPoseFrames[pose];
     const uint8_t* mask = kPoseMasks[pose];
@@ -6672,9 +6675,12 @@ static void PoseRender(int pose, int size, float rot_deg,
             float dy = (y + 0.5f - bob_px - cy) / scale_y;
             float rx = dx * cs + dy * sn + cx;
             float ry = -dx * sn + dy * cs + cy;
-            // 1.10x centre zoom: pose content fills the frame
-            float sx = S * 0.5f + (rx - cx) * (S / static_cast<float>(size)) / 1.10f;
-            float sy = S * 0.53f + (ry - cy) * (S / static_cast<float>(size)) / 1.10f;
+            // adaptive centre zoom capped at native sampling: figure
+            // fills the frame like v30, but source is never stretched
+            // past 1:1 (124px source at 112px display = ~1.006 scale)
+            const float zoom = fminf(1.10f, S / static_cast<float>(size));
+            float sx = S * 0.5f + (rx - cx) * (S / static_cast<float>(size)) / zoom;
+            float sy = S * 0.53f + (ry - cy) * (S / static_cast<float>(size)) / zoom;
             if (sx < -2 || sy < -2 || sx > S + 1 || sy > S + 1) {
                 kGirlCanvas[y * size + x] = bg565;
                 continue;
