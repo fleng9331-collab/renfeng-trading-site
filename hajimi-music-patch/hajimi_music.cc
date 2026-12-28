@@ -4,6 +4,7 @@
 //   uint16 LE name_len + name (UTF-8) + MP3 (mono 24kHz 64kbps)
 // The song is flashed locally; it is never part of the firmware build.
 #include "hajimi_music.h"
+#include "hajimi_self.h"  // v36 self-awareness
 #include "hajimi_game.h"  // v14 game gating
 #include "hajimi_apps.h"  // v15 apps gating
 
@@ -131,6 +132,12 @@ std::atomic<bool> g_animator_started{false};
 std::atomic<bool> g_applying_frame{false};  // suppress self-notification
 char g_base_emotion[24] = "neutral";
 volatile bool g_base_changed = false;
+// v36 self-awareness: animator mode/frame exposed to get_state, plus
+// an expression override she can set herself via self.expression.set.
+volatile int g_anim_mode = 0;  // 0 wait 1 rest 2 speak 3 apps 4 listen 5 music 6 override
+char g_current_frame[24] = "neutral_2";
+char g_override_emotion[24] = "";
+volatile int64_t g_override_until = 0;
 
 bool IsFrameName(const char* e) {
     if (!e) return false;
@@ -258,6 +265,8 @@ void AnimatorTask(void*) {
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
+        strncpy(g_current_frame, frame, sizeof(g_current_frame) - 1);
+        g_current_frame[sizeof(g_current_frame) - 1] = '\0';
         last_applied[sizeof(last_applied) - 1] = '\0';
         g_applying_frame = true;
         display->SetEmotion(frame);
@@ -289,8 +298,28 @@ void AnimatorTask(void*) {
         if (IsGameActive() || IsAppsActive()) {
             idle_since = now;
             wait_since = now;
-            prev_mode = 3;
+            prev_mode = 3; g_anim_mode = 3;
             was_listening = false;
+            continue;
+        }
+        // v36: expression she chose herself wins for a few seconds
+        // (not while listening or playing music).
+        if (now < g_override_until && !g_playing.load() &&
+            Application::GetInstance().GetDeviceState() !=
+                kDeviceStateListening) {
+            if (prev_mode != 6) { idx = 0; speak_next = 0; }
+            prev_mode = 6; g_anim_mode = 6;
+            idle_since = now;
+            if (now < speak_next) continue;
+            const FrameSet* set = nullptr;
+            for (const auto& fs : kFrameSets) {
+                if (strcmp(fs.base, g_override_emotion) == 0) { set = &fs; break; }
+            }
+            if (set) {
+                apply(set->frames[idx % set->count]);
+                idx = (idx + 1) % set->count;
+                speak_next = now + set->period_ms;
+            }
             continue;
         }
 
@@ -312,14 +341,14 @@ void AnimatorTask(void*) {
         if (now < nod_until && speaking) {
             // bowed blink, then eyes-open ear pose, then speaking set
             apply(now < nod_until - 300 ? "greeting_3" : "neutral_tilt");
-            prev_mode = 2;
+            prev_mode = 2; g_anim_mode = 2;
             continue;
         }
 
         // Music: guitar + headphones frames only, slow sway.
         if (music && !speaking) {
             if (prev_mode != 5) { idx = 0; speak_next = 0; }
-            prev_mode = 5;
+            prev_mode = 5; g_anim_mode = 5;
             if (now < speak_next) continue;
             static const char* const kMusic[] = {
                 "relaxed_2", "relaxed_note2", "relaxed_2", "relaxed_note2"};
@@ -332,7 +361,7 @@ void AnimatorTask(void*) {
         // Speaking: animation follows the server emotion family.
         if (speaking) {
             if (prev_mode != 2) { idx = 0; speak_next = 0; }
-            prev_mode = 2;
+            prev_mode = 2; g_anim_mode = 2;
             const FrameSet* set = nullptr;
             for (const auto& fs : kFrameSets) {
                 if (strcmp(fs.base, current) == 0) { set = &fs; break; }
@@ -351,7 +380,7 @@ void AnimatorTask(void*) {
         // Listening: hand to ear, held; blink only, no pose rotation.
         if (listening) {
             if (prev_mode != 4) wait_since = now;
-            prev_mode = 4;
+            prev_mode = 4; g_anim_mode = 4;
             apply(blink_frame("neutral_tilt", "neutral_5", wait_since));
             continue;
         }
@@ -359,14 +388,14 @@ void AnimatorTask(void*) {
         // Rest after five minutes idle.
         if (idle && now - idle_since >= kRestAfterIdleMs) {
             if (prev_mode != 1) wait_since = now;
-            prev_mode = 1;
+            prev_mode = 1; g_anim_mode = 1;
             apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
             continue;
         }
 
         // Waiting: 5 poses facing the user, ~30s each, slow blink.
         if (prev_mode != 0) wait_since = now;
-        prev_mode = 0;
+        prev_mode = 0; g_anim_mode = 0;
         const int64_t elapsed = now - wait_since;
         const PoseStep& step =
             kWaitPoses[(elapsed / kWaitPoseMs) % kWaitPoseCount];
@@ -405,6 +434,7 @@ void PlaybackTask(void* arg) {
     {
         SetDisplay("播放中", "relaxed_2", info->name.c_str());
         OnServerEmotion("relaxed");  // animator cycles relaxed frames (v13)
+        NoteSelfEvent("你开始放本地歌《圣诞结》");
         auto& audio = Application::GetInstance().GetAudioService();
 
         std::vector<uint8_t> in(4096);
@@ -554,6 +584,62 @@ void OnServerEmotion(const char* emotion) {
     g_base_emotion[sizeof(g_base_emotion) - 1] = '\0';
     g_base_changed = true;
     StartAnimatorOnce();
+}
+
+
+// ---- v36 self-awareness -------------------------------------------------
+bool SetExpressionOverride(const char* emotion, std::string* msg) {
+    if (!emotion) { if (msg) *msg = "empty expression"; return false; }
+    bool known = false;
+    for (const auto& fs : kFrameSets) {
+        if (strcmp(fs.base, emotion) == 0) { known = true; break; }
+    }
+    if (!known) {
+        if (msg) *msg = std::string("unknown expression: ") + emotion;
+        return false;
+    }
+    strncpy(g_override_emotion, emotion, sizeof(g_override_emotion) - 1);
+    g_override_emotion[sizeof(g_override_emotion) - 1] = '\0';
+    g_override_until = esp_timer_get_time() / 1000 + 8000;
+    StartAnimatorOnce();
+    NoteSelfEvent("你自己换了个表情");
+    if (msg) *msg = std::string("expression set: ") + emotion;
+    return true;
+}
+
+std::string AnimatorScreenDesc() {
+    const char* frame = g_current_frame;
+    switch (g_anim_mode) {
+        case 1:
+            return "你困了，闭着眼睛打哈欠，头顶冒着 Zzz，正在休息睡觉，被叫醒会有点迷糊";
+        case 4:
+            return "你把手贴在耳朵边，认真听冷风说话，偶尔眨眨眼";
+        case 5:
+            return "你戴着耳机抱着吉他，闭着眼睛跟着《圣诞结》轻轻摇头，正在放歌享受";
+        case 2:
+        case 6: {
+            std::string e = g_anim_mode == 6 ? g_override_emotion
+                                             : g_base_emotion;
+            return "你正在说话，脸上是「" + e + "」的表情动画（开心会挥手、难过会垂头、喜欢会冒爱心、困了冒 Zzz）";
+        }
+        default: {
+            // Waiting poses (frame names repurposed in assets-v25).
+            if (strcmp(frame, "waiting_1") == 0 ||
+                strcmp(frame, "neutral_tilt2") == 0)
+                return "你在主界面待机，双手交叉放在身前看着冷风，偶尔眨眼";
+            if (strcmp(frame, "greeting_wave") == 0 ||
+                strcmp(frame, "greeting_wave2") == 0 ||
+                strcmp(frame, "greeting_2") == 0)
+                return "你在主界面待机，正抬手跟冷风打招呼挥手";
+            if (strcmp(frame, "waiting_2") == 0 ||
+                strcmp(frame, "neutral_3") == 0)
+                return "你在主界面待机，左手扶着头看着冷风，偶尔眨眼";
+            if (strcmp(frame, "waiting_3") == 0 ||
+                strcmp(frame, "neutral_4") == 0)
+                return "你在主界面待机，右手扶着头看着冷风，偶尔眨眼";
+            return "你在主界面待机，双手托着腮看着冷风，偶尔眨眼";
+        }
+    }
 }
 
 void RegisterMusicTools() {

@@ -160,6 +160,7 @@ diag("board buttons/tools", b, r"(Button |InitializeButtons|InitializeTools|Lamp
 for f in ("hajimi_music.h", "hajimi_music.cc",
           "hajimi_game.h", "hajimi_game.cc",  # v14 game
           "hajimi_apps.h", "hajimi_apps.cc",  # v15 menu apps
+          "hajimi_self.h", "hajimi_self.cc",  # v36 self-awareness
           "hajimi_poses.h"):  # v29 pose frames
     shutil.copy(PATCH_DIR / f, BOARD / f)
     print(f"copied {f} -> {BOARD}")
@@ -167,10 +168,11 @@ for f in ("hajimi_music.h", "hajimi_music.cc",
 if "hajimi_music.h" not in b:
     b = b.replace('#include "lamp_controller.h"',
                   '#include "lamp_controller.h"\n#include "hajimi_music.h"'
-                  '\n#include "hajimi_game.h"\n#include "hajimi_apps.h"', 1)
+                  '\n#include "hajimi_game.h"\n#include "hajimi_apps.h"'
+                  '\n#include "hajimi_self.h"', 1)
     if "hajimi_music.h" not in b:
         b = ('#include "hajimi_music.h"\n#include "hajimi_game.h"'
-             '\n#include "hajimi_apps.h"\n') + b
+             '\n#include "hajimi_apps.h"\n#include "hajimi_self.h"\n') + b
 
 # Volume button members + constructor init (stock LCD board has boot only).
 if "volume_up_button_" not in b:
@@ -272,7 +274,8 @@ if "HAJIMI v13 K3" not in b:
 if "RegisterMusicTools" not in b:
     b = re.sub(r"static LampController lamp\(LAMP_GPIO\);",
                "// LampController removed: GPIO18 is K4 (*), left untouched in v12.\n"
-               "        hajimi::RegisterMusicTools();", b, count=1)
+               "        hajimi::RegisterMusicTools();\n"
+               "        hajimi::RegisterSelfTools();  // v36 self-awareness", b, count=1)
     if "RegisterMusicTools" not in b:
         sys.exit("FATAL: LampController line not found; register tools manually")
     print("board: music tools registered, lamp removed")
