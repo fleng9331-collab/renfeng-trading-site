@@ -1,4 +1,7 @@
 // hajimi_apps.cc
+// v35: wood-fish only -- lighter mallet / pale-gold rings / orange
+// merit count (no dark halo look), floating +1 moved to the
+// top-right corner clear of her head. Everything else = v34.
 // v34: anchored girl (NO whole-image bob/rot/squash float in any
 // small app), pose-blend transitions, per-scene frame buckets so
 // static poses are not redrawn, full-size dark hint text (no
@@ -7538,8 +7541,10 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                 const float rr01 = rip - ring * 0.3f;
                 if (rr01 < 0.0f || rr01 > 1.0f) continue;
                 const int rr = 8 + static_cast<int>(rr01 * 34.0f);
+                // v35: pale gold, fades to white fast -- no
+                // dark speckled halo over her hair
                 const uint32_t col = BlendColor(
-                    GOLD, bg, static_cast<int>(rr01 * 215.0f));
+                    0xFFE3A3, bg, static_cast<int>(rr01 * 235.0f));
                 for (int i = 0; i < 24; ++i) {
                     const float a = i * 6.2831853f / 24.0f;
                     px.Circle(contact_x +
@@ -7558,14 +7563,16 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                 GirlSparkle(px, contact_x + 2, contact_y - 20, 3,
                             ORANGE);
             }
-            // floating +1 beside her head
-            const int py_y = contact_y - 18 -
-                             static_cast<int>(rip * 20.0f);
+            // v35: +1 pinned to the top-right corner on white,
+            // bright orange, clear of her head/mallet (the old
+            // one floated over her hair and read as a dark mark
+            // in the middle of the picture)
+            const int py_y = 16 - static_cast<int>(rip * 6.0f);
             const uint32_t col = BlendColor(
-                ORANGE, bg, static_cast<int>(rip * 160.0f));
-            px.Line(98, py_y, 108, py_y, col, 3);
-            px.Line(103, py_y - 5, 103, py_y + 5, col, 3);
-            px.Line(114, py_y - 5, 114, py_y + 5, col, 3);
+                ORANGE, bg, static_cast<int>(rip * 110.0f));
+            px.Line(106, py_y, 114, py_y, col, 3);
+            px.Line(110, py_y - 4, 110, py_y + 4, col, 3);
+            px.Line(120, py_y - 4, 120, py_y + 4, col, 3);
             // music notes drifting up both sides
             for (int side = -1; side <= 1; side += 2) {
                 const int nx = 64 + side * 50;
@@ -7581,7 +7588,9 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         if (param > 0 && param % 10 == 0 && age >= 0 && age < 700)
             GirlHeart(px, 14, 16, 5, PINK);
         // mallet on top of everything: handle + wooden head
-        px.Line(grip_x, grip_y, head_x, head_y, BROWN, 5);
+        // v35: light wood colours (dark brown read as a dark
+        // smudge over her hair)
+        px.Line(grip_x, grip_y, head_x, head_y, WOOD, 4);
         {
             float dx = static_cast<float>(head_x - grip_x);
             float dy = static_cast<float>(head_y - grip_y);
@@ -7590,12 +7599,12 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             const int pxp = static_cast<int>(-dy * 9.0f);
             const int pyp = static_cast<int>(dx * 9.0f);
             px.Line(head_x - pxp, head_y - pyp,
-                    head_x + pxp, head_y + pyp, WOOD, 12);
-            px.Circle(head_x - pxp, head_y - pyp, 5, BROWN);
-            px.Circle(head_x + pxp, head_y + pyp, 5, BROWN);
-            px.Circle(head_x, head_y, 4, 0xEFC07A);
+                    head_x + pxp, head_y + pyp, 0xEFC07A, 12);
+            px.Circle(head_x - pxp, head_y - pyp, 5, WOOD);
+            px.Circle(head_x + pxp, head_y + pyp, 5, WOOD);
+            px.Circle(head_x, head_y, 4, 0xFFE3A3);
         }
-        px.Circle(grip_x, grip_y, 4, BROWN);
+        px.Circle(grip_x, grip_y, 4, WOOD);
         break;
     }
     case GS_ALARM: {
@@ -9137,8 +9146,9 @@ static void RenderWood(int64_t now) {
 
     snprintf(text, sizeof(text), "%d", wood_count);
 
-    Number(text, 119, 2,
-           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN);
+    // v35: merit count always bright orange (was brown at rest)
+    Number(text, 119, 2, ORANGE);
+    (void)elapsed;
     ui.text[15].FitScale(2, 139, 124, 20, "功德 #敲 ↑清零", INK);
 }
 
