@@ -1653,7 +1653,7 @@ static void ReminderTick(int64_t now) {
             DismissNotice();
     }
 
-    if (!pref.water || inside || open_request.load())
+    if (!pref.water || open_request.load())
         return;
 
     if (notice != NOTICE_NONE || water_pending.load())
@@ -9291,68 +9291,49 @@ static void RenderNotice(int64_t now) {
 
     ui.ShowPopup(true);
 
-    if (notice == NOTICE_WATER) {
-        // v28: full-screen, she stays exactly where she is on the
-        // home screen (124x124 at x=2,y=2) and the cup eases up to
-        // her mouth -- same GS_WATER drinking animation as the app,
-        // no jump cut to a different picture.
-        lv_obj_set_pos(ui.popup, 0, 0);
-        lv_obj_set_size(ui.popup, 128, 160);
-        ui.popup_bg.Put(0, 0, 128, 160, WHITE);
-        ui.popup_icon.Put(0, 0, 128, 126, GRAPH_GIRL,
-                          GS_WATER_HOME, 1,
-                          static_cast<int>((now / 50) % 100000));
-        ui.popup_title.Put(2, 126, 124, 18, "该喝水了", INK);
-        ui.popup_info.Put(2, 144, 124, 16, "#已喝 ↑延后", BLUE);
-        ui.popup_bg.Finish();
-        ui.popup_icon.Finish();
-        ui.popup_title.Finish();
-        ui.popup_info.Finish();
-        return;
-    }
-
-    lv_obj_set_pos(ui.popup, 4, 29);
-    lv_obj_set_size(ui.popup, 120, 102);
-
-    int icon = ALARM;
-
-    const char* title = "";
-    const char* help = "#知道了";
+    // v30: every reminder is her, big and full-screen, with the
+    // matching animation -- no icon box. Water: she holds the cup
+    // with both hands, lifts it to her mouth, tips her head back
+    // to drink, lowers it, loops (GS_WATER_HOME). Countdown: she
+    // holds the hourglass. Tomato: she celebrates. Alarm: she
+    // slaps the alarm clock.
+    int scene = GS_WATER_HOME;
+    int param = 1;
+    const char* title = "该喝水啦";
+    const char* help = "#知道了 ↑延后";
 
     switch (notice) {
+    case NOTICE_WATER:
+        break;
+    case NOTICE_COUNTDOWN:
+        scene = GS_COUNTDOWN;
+        param = 1100;  // finished
+        title = "倒计时到啦";
+        help = "#知道了";
+        break;
+    case NOTICE_TOMATO:
+        scene = GS_TOMATO;
+        param = 1100;
+        title = tomato_rest ? "休息结束啦" : "专注完成啦";
+        help = "#知道了";
+        break;
     case NOTICE_ALARM:
-        icon = ALARM;
-        title = "闹钟响了";
+        scene = GS_ALARM;
+        param = pref.alarm_hour * 60 + pref.alarm_minute + 2000;
+        title = "闹钟响啦";
         help = "#关闭";
         break;
-
-    case NOTICE_TOMATO:
-        icon = TOMATO;
-        title = tomato_rest ? "休息结束" : "专注完成";
-        break;
-
-    case NOTICE_COUNTDOWN:
-        icon = COUNTDOWN;
-        title = "时间到了";
-        break;
-
     default:
         break;
     }
 
-    ui.popup_bg.Put(0, 0, 120, 102,
-                    WHITE, 12, BLUE, 2);
-
-    int dx = 0;
-
-    if (notice == NOTICE_ALARM)
-        dx = (now / 200) % 2 ? 2 : -2;
-
-    ui.popup_icon.Icon(39 + dx, 5, 42, icon);
-
-    ui.popup_title.Put(2, 49, 116, 24, title, INK);
-    ui.popup_info.Put(2, 74, 116, 23, help, BLUE);
-
+    lv_obj_set_pos(ui.popup, 0, 0);
+    lv_obj_set_size(ui.popup, 128, 160);
+    ui.popup_bg.Put(0, 0, 128, 160, WHITE);
+    ui.popup_icon.Put(0, 0, 128, 126, GRAPH_GIRL, scene, param,
+                      static_cast<int>((now / 50) % 100000));
+    ui.popup_title.Put(2, 126, 124, 18, title, INK);
+    ui.popup_info.Put(2, 144, 124, 16, help, BLUE);
     ui.popup_bg.Finish();
     ui.popup_icon.Finish();
     ui.popup_title.Finish();
