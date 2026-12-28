@@ -71,7 +71,7 @@ constexpr int64_t WATER_INTERVAL = 45LL * MINUTE;
 constexpr int64_t WATER_SNOOZE = 10LL * MINUTE;
 constexpr int64_t WIFI_CACHE_MS = 1000LL;
 
-constexpr uint32_t BG       = 0xE9F1FA;  // v31 slightly deeper for figure contrast
+constexpr uint32_t BG       = 0xFFFFFF;  // v32: white like home screen, pale-blue bg made figure look washed out
 constexpr uint32_t WHITE    = 0xFFFFFF;
 constexpr uint32_t INK      = 0x263D56;
 constexpr uint32_t MUTED    = 0x59708A;
@@ -6722,22 +6722,28 @@ static bool PoseDecode(int pose, const uint16_t** out_src,
     memset(slot.mask, 0, (kPoseSize * kPoseSize + 7) / 8);
     for (int y = 0; y < kPoseSize; ++y) {
         for (int x = 0; x < kPoseSize; ++x) {
-            int r = 0, g = 0, b = 0, bg_count = 0;
+            // v32: average figure pixels only. v31 averaged the
+            // white background index into edge pixels, whitening
+            // the whole silhouette (user: looks pale/washed out).
+            int r = 0, g = 0, b = 0, bg_count = 0, cnt = 0;
             for (int dy = 0; dy < 2; ++dy) {
                 for (int dx = 0; dx < 2; ++dx) {
                     const uint8_t idx = kPoseScratch[
                         (2 * y + dy) * kPoseSrcSize + 2 * x + dx];
-                    if (idx == 255) ++bg_count;
+                    if (idx == 255) { ++bg_count; continue; }
                     const uint16_t v = pal[idx];
                     r += (v >> 11) & 31;
                     g += (v >> 5) & 63;
                     b += v & 31;
+                    ++cnt;
                 }
             }
             const int o = y * kPoseSize + x;
+            if (cnt == 0) { r = 31; g = 63; b = 31; cnt = 1; }
             slot.img[o] = static_cast<uint16_t>(
-                (((r + 2) / 4) << 11) | (((g + 2) / 4) << 5) |
-                ((b + 2) / 4));
+                (((r + cnt / 2) / cnt) << 11) |
+                (((g + cnt / 2) / cnt) << 5) |
+                ((b + cnt / 2) / cnt));
             if (bg_count >= 3) slot.mask[o >> 3] |= 1 << (o & 7);
         }
     }
