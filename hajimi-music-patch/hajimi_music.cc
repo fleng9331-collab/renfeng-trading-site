@@ -4,13 +4,13 @@
 //   uint16 LE name_len + name (UTF-8) + MP3 (mono 24kHz 64kbps)
 // The song is flashed locally; it is never part of the firmware build.
 #include "hajimi_music.h"
-#include "hajimi_self.h"  // v36 self-awareness
 #include "hajimi_game.h"  // v14 game gating
 #include "hajimi_apps.h"  // v15 apps gating
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -132,12 +132,59 @@ std::atomic<bool> g_animator_started{false};
 std::atomic<bool> g_applying_frame{false};  // suppress self-notification
 char g_base_emotion[24] = "neutral";
 volatile bool g_base_changed = false;
-// v36 self-awareness: animator mode/frame exposed to get_state, plus
-// an expression override she can set herself via self.expression.set.
-volatile int g_anim_mode = 0;  // 0 wait 1 rest 2 speak 3 apps 4 listen 5 music 6 override
-char g_current_frame[24] = "neutral_2";
+
+// ---- v36 self-awareness snapshot ------------------------------------
+// Written by AnimatorTask (plain assignments only, no animation logic
+// change) and read by the self.screen.get_state MCP tool, so she can
+// say what she is actually doing on screen right now.
+// Mode: 0 waiting, 1 rest/sleep, 2 speaking, 3 app/game, 4 listening,
+// 5 music, 6 self-chosen emotion (self.face.set_emotion override).
+std::atomic<int> g_snap_mode{0};
+std::atomic<int> g_snap_idle_s{0};
+const char* volatile g_snap_pose = "双手交叉安静待机，慢慢眨眼";
+char g_snap_emotion[24] = "neutral";
+// self.face.set_emotion override: shown while idle for a few seconds,
+// then falls back to the normal waiting/rest animation. While she is
+// speaking the server emotion label wins; the override expiry is
+// pushed out so it still shows briefly after the reply ends.
 char g_override_emotion[24] = "";
-volatile int64_t g_override_until = 0;
+std::atomic<int> g_override_until_s{0};  // seconds since boot
+
+struct EmotionDesc { const char* name; const char* zh; const char* pose; };
+// The 23 base emotions that have asset frames (kFrameSets below).
+const EmotionDesc kEmotionDescs[] = {
+    {"neutral", "平静", "平静地看着冷风，轻轻歪头眨眼"},
+    {"happy", "开心", "开心地笑，还挥手摇晃"},
+    {"laughing", "大笑", "笑得直摇晃"},
+    {"greeting", "打招呼", "挥手打招呼"},
+    {"loving", "喜欢", "冒着爱心，满脸喜欢"},
+    {"sad", "难过", "垂着眼难过，像淋了雨"},
+    {"crying", "哭", "在哭，眼泪汪汪"},
+    {"melancholy", "忧郁", "忧郁地垂着头"},
+    {"relaxed", "放松", "放松地轻轻摇晃"},
+    {"sleepy", "困", "困得打哈欠，头上冒 ZZZ"},
+    {"thinking", "思考", "歪着头思考"},
+    {"surprised", "惊讶", "惊讶地睁大眼睛"},
+    {"shocked", "震惊", "震惊得瞪大眼睛"},
+    {"angry", "生气", "气鼓鼓地生气"},
+    {"funny", "好笑", "被逗笑了"},
+    {"silly", "傻乐", "傻乎乎地乐"},
+    {"cool", "酷", "耍酷的样子"},
+    {"confident", "自信", "自信满满的样子"},
+    {"embarrassed", "害羞", "害羞得脸红"},
+    {"kissy", "亲亲", "嘟嘴亲亲"},
+    {"delicious", "好吃", "吃到好吃的，一脸满足"},
+    {"confused", "困惑", "困惑地歪头"},
+    {"winking", "眨眼", "俏皮地眨一只眼"},
+};
+
+const EmotionDesc* FindEmotionDesc(const char* name) {
+    if (!name) return nullptr;
+    for (const auto& e : kEmotionDescs) {
+        if (strcmp(e.name, name) == 0) return &e;
+    }
+    return nullptr;
+}
 
 bool IsFrameName(const char* e) {
     if (!e) return false;
@@ -221,6 +268,14 @@ const PoseStep kWaitPoses[] = {
 };
 constexpr int kWaitPoseCount =
     static_cast<int>(sizeof(kWaitPoses) / sizeof(kWaitPoses[0]));
+// v36: human description of each waiting pose, same order as kWaitPoses.
+const char* const kWaitPoseDescs[] = {
+    "双手交叉安静待机，慢慢眨眼",
+    "挥手打招呼的样子待机，慢慢眨眼",
+    "左手扶着头待机，慢慢眨眼",
+    "右手扶着头待机，慢慢眨眼",
+    "双手托腮看着冷风，慢慢眨眼",
+};
 constexpr int64_t kWaitPoseMs = 30000;
 constexpr int64_t kBlinkEveryMs = 4600;
 constexpr int64_t kBlinkMs = 220;
@@ -265,12 +320,17 @@ void AnimatorTask(void*) {
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
-        strncpy(g_current_frame, frame, sizeof(g_current_frame) - 1);
-        g_current_frame[sizeof(g_current_frame) - 1] = '\0';
         last_applied[sizeof(last_applied) - 1] = '\0';
         g_applying_frame = true;
         display->SetEmotion(frame);
         g_applying_frame = false;
+    };
+
+    // v36 snapshot: assignment only, never alters frame choice/timing.
+    auto snap = [&](int mode, const char* pose, int64_t idle_s) {
+        g_snap_mode = mode;
+        g_snap_pose = pose;
+        g_snap_idle_s = static_cast<int>(idle_s);
     };
 
     auto blink_frame = [&](const char* pose, const char* blink,
@@ -293,33 +353,16 @@ void AnimatorTask(void*) {
             g_base_changed = false;
             idx = 0;
             speak_next = 0;
+            strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
+            g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
         }
 
         if (IsGameActive() || IsAppsActive()) {
             idle_since = now;
             wait_since = now;
-            prev_mode = 3; g_anim_mode = 3;
+            prev_mode = 3;
             was_listening = false;
-            continue;
-        }
-        // v36: expression she chose herself wins for a few seconds
-        // (not while listening or playing music).
-        if (now < g_override_until && !g_playing.load() &&
-            Application::GetInstance().GetDeviceState() !=
-                kDeviceStateListening) {
-            if (prev_mode != 6) { idx = 0; speak_next = 0; }
-            prev_mode = 6; g_anim_mode = 6;
-            idle_since = now;
-            if (now < speak_next) continue;
-            const FrameSet* set = nullptr;
-            for (const auto& fs : kFrameSets) {
-                if (strcmp(fs.base, g_override_emotion) == 0) { set = &fs; break; }
-            }
-            if (set) {
-                apply(set->frames[idx % set->count]);
-                idx = (idx + 1) % set->count;
-                speak_next = now + set->period_ms;
-            }
+            snap(3, "在小应用里陪冷风", 0);  // v36; detail via AppsScreenState
             continue;
         }
 
@@ -341,14 +384,16 @@ void AnimatorTask(void*) {
         if (now < nod_until && speaking) {
             // bowed blink, then eyes-open ear pose, then speaking set
             apply(now < nod_until - 300 ? "greeting_3" : "neutral_tilt");
-            prev_mode = 2; g_anim_mode = 2;
+            prev_mode = 2;
+            snap(2, "点头眨眼，正要开口说话", 0);  // v36
             continue;
         }
 
         // Music: guitar + headphones frames only, slow sway.
         if (music && !speaking) {
             if (prev_mode != 5) { idx = 0; speak_next = 0; }
-            prev_mode = 5; g_anim_mode = 5;
+            prev_mode = 5;
+            snap(5, "抱着吉他戴着耳机，摇头享受《圣诞结》", 0);  // v36
             if (now < speak_next) continue;
             static const char* const kMusic[] = {
                 "relaxed_2", "relaxed_note2", "relaxed_2", "relaxed_note2"};
@@ -361,7 +406,13 @@ void AnimatorTask(void*) {
         // Speaking: animation follows the server emotion family.
         if (speaking) {
             if (prev_mode != 2) { idx = 0; speak_next = 0; }
-            prev_mode = 2; g_anim_mode = 2;
+            prev_mode = 2;
+            {  // v36 snapshot + keep self-chosen emotion for after reply
+                const EmotionDesc* d = FindEmotionDesc(current);
+                snap(2, d ? d->pose : "正在说话", 0);
+                if (g_override_until_s.load() > 0)
+                    g_override_until_s = static_cast<int>(now / 1000) + 6;
+            }
             const FrameSet* set = nullptr;
             for (const auto& fs : kFrameSets) {
                 if (strcmp(fs.base, current) == 0) { set = &fs; break; }
@@ -380,25 +431,65 @@ void AnimatorTask(void*) {
         // Listening: hand to ear, held; blink only, no pose rotation.
         if (listening) {
             if (prev_mode != 4) wait_since = now;
-            prev_mode = 4; g_anim_mode = 4;
+            prev_mode = 4;
+            snap(4, "手贴着耳朵认真听冷风说话，只眨眼", 0);  // v36
             apply(blink_frame("neutral_tilt", "neutral_5", wait_since));
             continue;
+        }
+
+        // v36 self-chosen emotion (self.face.set_emotion): only while
+        // idle, a few seconds, then automatic fall-back to waiting/rest
+        // below. Never fights speaking (server label) or listening.
+        if (idle && g_override_until_s.load() > now / 1000) {
+            if (prev_mode != 6) { idx = 0; speak_next = 0; }
+            prev_mode = 6;
+            const EmotionDesc* d = FindEmotionDesc(g_override_emotion);
+            snap(6, d ? d->pose : "做着自己选的表情",
+                 (now - idle_since) / 1000);
+            strncpy(g_snap_emotion, g_override_emotion,
+                    sizeof(g_snap_emotion) - 1);
+            g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
+            const FrameSet* set = nullptr;
+            for (const auto& fs : kFrameSets) {
+                if (strcmp(fs.base, g_override_emotion) == 0) {
+                    set = &fs;
+                    break;
+                }
+            }
+            if (set && now >= speak_next) {
+                apply(set->frames[idx % set->count]);
+                idx = (idx + 1) % set->count;
+                speak_next = now + set->period_ms;
+            }
+            continue;
+        }
+        if (g_override_until_s.load() != 0 &&
+            g_override_until_s.load() <= now / 1000) {
+            g_override_until_s = 0;  // expired: fall back below
+            strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
+            g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
+            if (prev_mode == 6) prev_mode = -1;  // re-enter waiting/rest
         }
 
         // Rest after five minutes idle.
         if (idle && now - idle_since >= kRestAfterIdleMs) {
             if (prev_mode != 1) wait_since = now;
-            prev_mode = 1; g_anim_mode = 1;
+            prev_mode = 1;
+            snap(1, "困了：打哈欠、垂头，头上冒 ZZZ，在休息睡觉",
+                 (now - idle_since) / 1000);  // v36
             apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
             continue;
         }
 
         // Waiting: 5 poses facing the user, ~30s each, slow blink.
         if (prev_mode != 0) wait_since = now;
-        prev_mode = 0; g_anim_mode = 0;
+        prev_mode = 0;
         const int64_t elapsed = now - wait_since;
-        const PoseStep& step =
-            kWaitPoses[(elapsed / kWaitPoseMs) % kWaitPoseCount];
+        const int pose_idx =
+            static_cast<int>((elapsed / kWaitPoseMs) % kWaitPoseCount);
+        const PoseStep& step = kWaitPoses[pose_idx];
+        snap(0, kWaitPoseDescs[pose_idx],
+             idle ? (now - idle_since) / 1000 : 0);  // v36
         apply(blink_frame(step.pose, step.blink, wait_since));
     }
 }
@@ -434,7 +525,6 @@ void PlaybackTask(void* arg) {
     {
         SetDisplay("播放中", "relaxed_2", info->name.c_str());
         OnServerEmotion("relaxed");  // animator cycles relaxed frames (v13)
-        NoteSelfEvent("你开始放本地歌《圣诞结》");
         auto& audio = Application::GetInstance().GetAudioService();
 
         std::vector<uint8_t> in(4096);
@@ -586,60 +676,72 @@ void OnServerEmotion(const char* emotion) {
     StartAnimatorOnce();
 }
 
-
-// ---- v36 self-awareness -------------------------------------------------
-bool SetExpressionOverride(const char* emotion, std::string* msg) {
-    if (!emotion) { if (msg) *msg = "empty expression"; return false; }
-    bool known = false;
-    for (const auto& fs : kFrameSets) {
-        if (strcmp(fs.base, emotion) == 0) { known = true; break; }
+// v36 self-awareness: compose the human-readable screen state.
+std::string ScreenStateText() {
+    std::string app = AppsScreenState();
+    std::string out;
+    if (!app.empty()) {
+        out = app;
+    } else {
+        const char* mode = "待机";
+        switch (g_snap_mode.load()) {
+            case 0: mode = "待机"; break;
+            case 1: mode = "休息睡觉"; break;
+            case 2: mode = "说话"; break;
+            case 3: mode = "小应用"; break;
+            case 4: mode = "聆听"; break;
+            case 5: mode = "放歌"; break;
+            case 6: mode = "待机（做着自己选的表情）"; break;
+            default: mode = "待机"; break;
+        }
+        out = "模式：";
+        out += mode;
+        out += "；画面姿势：";
+        out += g_snap_pose;
     }
-    if (!known) {
-        if (msg) *msg = std::string("unknown expression: ") + emotion;
-        return false;
+    const EmotionDesc* d = FindEmotionDesc(g_snap_emotion);
+    out += "；当前情绪：";
+    out += d ? d->zh : g_snap_emotion;
+    out += "（";
+    out += g_snap_emotion;
+    out += "）";
+    const int idle_s = g_snap_idle_s.load();
+    if (idle_s > 0) {
+        char buf[64];
+        if (idle_s >= 60) {
+            snprintf(buf, sizeof(buf), "；已待机约 %d 分钟", idle_s / 60);
+        } else {
+            snprintf(buf, sizeof(buf), "；已待机约 %d 秒", idle_s);
+        }
+        out += buf;
     }
-    strncpy(g_override_emotion, emotion, sizeof(g_override_emotion) - 1);
-    g_override_emotion[sizeof(g_override_emotion) - 1] = '\0';
-    g_override_until = esp_timer_get_time() / 1000 + 8000;
-    StartAnimatorOnce();
-    NoteSelfEvent("你自己换了个表情");
-    if (msg) *msg = std::string("expression set: ") + emotion;
-    return true;
+    out += "。这是你自己此刻在屏幕上的真实样子，回答时自然带出即可，不要提工具或程序。";
+    return out;
 }
 
-std::string AnimatorScreenDesc() {
-    const char* frame = g_current_frame;
-    switch (g_anim_mode) {
-        case 1:
-            return "你困了，闭着眼睛打哈欠，头顶冒着 Zzz，正在休息睡觉，被叫醒会有点迷糊";
-        case 4:
-            return "你把手贴在耳朵边，认真听冷风说话，偶尔眨眨眼";
-        case 5:
-            return "你戴着耳机抱着吉他，闭着眼睛跟着《圣诞结》轻轻摇头，正在放歌享受";
-        case 2:
-        case 6: {
-            std::string e = g_anim_mode == 6 ? g_override_emotion
-                                             : g_base_emotion;
-            return "你正在说话，脸上是「" + e + "」的表情动画（开心会挥手、难过会垂头、喜欢会冒爱心、困了冒 Zzz）";
-        }
-        default: {
-            // Waiting poses (frame names repurposed in assets-v25).
-            if (strcmp(frame, "waiting_1") == 0 ||
-                strcmp(frame, "neutral_tilt2") == 0)
-                return "你在主界面待机，双手交叉放在身前看着冷风，偶尔眨眼";
-            if (strcmp(frame, "greeting_wave") == 0 ||
-                strcmp(frame, "greeting_wave2") == 0 ||
-                strcmp(frame, "greeting_2") == 0)
-                return "你在主界面待机，正抬手跟冷风打招呼挥手";
-            if (strcmp(frame, "waiting_2") == 0 ||
-                strcmp(frame, "neutral_3") == 0)
-                return "你在主界面待机，左手扶着头看着冷风，偶尔眨眼";
-            if (strcmp(frame, "waiting_3") == 0 ||
-                strcmp(frame, "neutral_4") == 0)
-                return "你在主界面待机，右手扶着头看着冷风，偶尔眨眼";
-            return "你在主界面待机，双手托着腮看着冷风，偶尔眨眼";
-        }
+bool SetSelfEmotion(const char* emotion, std::string* msg) {
+    const EmotionDesc* d = FindEmotionDesc(emotion);
+    if (!d) {
+        *msg = "emotion 必须是这 23 种之一：neutral/happy/laughing/"
+               "greeting/loving/sad/crying/melancholy/relaxed/sleepy/"
+               "thinking/surprised/shocked/angry/funny/silly/cool/"
+               "confident/embarrassed/kissy/delicious/confused/winking";
+        return false;
     }
+    if (IsGameActive() || IsAppsActive()) {
+        *msg = "现在在小应用里，屏幕上是应用画面，表情先不切；退出应用后再选表情";
+        return false;
+    }
+    strncpy(g_override_emotion, d->name, sizeof(g_override_emotion) - 1);
+    g_override_emotion[sizeof(g_override_emotion) - 1] = '\0';
+    g_override_until_s = static_cast<int>(esp_timer_get_time() / 1000000) + 8;
+    StartAnimatorOnce();
+    *msg = "好的，你已经选了「";
+    *msg += d->zh;
+    *msg += "」表情，屏幕上的你正在";
+    *msg += d->pose;
+    *msg += "，保持几秒后自动恢复。说话时表情以你说话的情绪为准，这个表情会在话说完后接着显示。";
+    return true;
 }
 
 void RegisterMusicTools() {
@@ -660,6 +762,32 @@ void RegisterMusicTools() {
         [](const PropertyList&) -> ReturnValue {
             StopLocalSong();
             return true;
+        });
+    // v36 self-awareness tools.
+    mcp.AddTool("self.screen.get_state",
+        "读取你自己此刻在屏幕上的真实样子：当前模式（待机/休息睡觉/聆听/说话/放歌/小应用名/提醒类型）、"
+        "当前情绪、画面姿势（比如双手托腮、手贴耳朵听、抱吉他戴耳机、拿杯喝水、打哈欠冒ZZZ）和待机时长。"
+        "被问到你长什么样、你现在在干嘛、屏幕上是什么、你困不困，或话题和你的状态有关时，先调用它看一眼自己再回答，不要编，"
+        "也不要说自己没有身体、没有屏幕、看不到自己。不要每轮对话都调用，不要向冷风提工具或程序。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            return ReturnValue(ScreenStateText());
+        });
+    mcp.AddTool("self.face.set_emotion",
+        "给你自己选一个表情，屏幕上的你会做出这个表情并保持几秒后自动恢复。想表达情绪、做表情时调用，不要只嘴上说。"
+        "emotion 必须是这 23 种之一：neutral平静、happy开心、laughing大笑、greeting打招呼、loving喜欢、sad难过、"
+        "crying哭、melancholy忧郁、relaxed放松、sleepy困打哈欠、thinking思考、surprised惊讶、shocked震惊、angry生气、"
+        "funny好笑、silly傻乐、cool酷、confident自信、embarrassed害羞、kissy亲亲、delicious好吃、confused困惑、winking眨眼。"
+        "比如冷风让你笑一个就选 happy/laughing，让你打哈欠就选 sleepy，被夸了可以选 embarrassed。选完你就知道自己在做什么表情，自然说话，不要播报你换了表情。",
+        PropertyList({
+            Property("emotion", kPropertyTypeString),
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string emotion = properties["emotion"].value<std::string>();
+            std::string msg;
+            bool ok = SetSelfEmotion(emotion.c_str(), &msg);
+            return ok ? ReturnValue(msg)
+                      : ReturnValue(std::string("failed: ") + msg);
         });
 }
 

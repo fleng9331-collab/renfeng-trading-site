@@ -12,7 +12,6 @@
 // 未在完整目标工程中编译及实机验证。
 
 #include "hajimi_apps.h"
-#include "hajimi_self.h"  // v36 self-awareness
 #include "hajimi_game.h"
 #include "hajimi_music.h"
 #include "hajimi_poses.h"
@@ -1593,10 +1592,6 @@ static void ShowNotice(Notice type, int64_t now) {
 
     notice = type;
     notice_since = now;
-    NoteSelfEvent(type == NOTICE_WATER ? "喝水提醒弹出来了，你举着杯子提醒冷风喝水" :
-                  type == NOTICE_ALARM ? "闹钟响了，你在拍闹钟" :
-                  type == NOTICE_TOMATO ? "番茄钟到时间了，你在庆祝" :
-                                          "倒计时结束了，你拿着沙漏提醒冷风");
 
     notice_until =
         now + (type == NOTICE_ALARM ? 30000 : 15000);
@@ -9731,7 +9726,6 @@ static void EnterMenu(int64_t now) {
 
     inside = true;
     active.store(true);
-    NoteSelfEvent("冷风按了星号键，你打开了小应用菜单");
 
     current = MENU;
     selected = 0;
@@ -9788,11 +9782,6 @@ static void StartApp(int index, int64_t now) {
 
     current = static_cast<App>(index);
     selection_time = now;
-    if (index >= 0 && index < ITEM_COUNT) {
-        char ev[64];
-        snprintf(ev, sizeof(ev), "冷风打开了%s，你在陪他用这个应用", names[index]);
-        NoteSelfEvent(ev);
-    }
 
     switch (current) {
     case CLOCK_PAGE:
@@ -10497,67 +10486,6 @@ static void AppsTask(void*) {
 // 原有八个公开接口
 // -----------------------------------------------------------------------------
 
-
-// v36 self-awareness: first-person screen description for
-// self.screen.get_state. Empty on the home screen (animator describes).
-std::string AppsScreenDesc() {
-    if (notice == NOTICE_WATER)
-        return "喝水提醒弹出来了，你双手拿着杯子举到嘴边喝水，正在提醒冷风该喝水了，等他按 # 说喝了";
-    if (notice == NOTICE_ALARM)
-        return "闹钟响啦，你被吵醒正伸手拍闹钟，提醒冷风时间到了";
-    if (notice == NOTICE_TOMATO)
-        return tomato_rest ? "番茄钟休息结束，你在庆祝提醒冷风回来专注"
-                           : "番茄钟专注完成，你开心地庆祝，提醒冷风休息一下";
-    if (notice == NOTICE_COUNTDOWN)
-        return "倒计时结束了，你举手欢呼提醒冷风时间到啦";
-    if (!inside) return "";
-    switch (current) {
-        case MENU:
-            return std::string("你在小应用菜单里，选中项停在「") +
-                   names[selected >= 0 && selected < ITEM_COUNT ? selected : 0] +
-                   "」，等冷风按 # 打开";
-        case TOMATO:
-            return tomato_rest
-                ? "你在番茄钟休息时间，抬手看手表陪冷风休息"
-                : "你在番茄钟专注时间，认真陪冷风专注，偶尔抬手看手表看还剩多久";
-        case CLOCK_PAGE:
-            return "你在时钟页，双手托腮陪冷风看时间，旁边表盘摆锤一下一下摆";
-        case WEATHER:
-            return "你在天气页，按今天的天气换了样子（晴天星光、雨天撑伞、雪天看雪），陪冷风看天气";
-        case METRONOME:
-            return "你在节拍器页，跟着节拍一下一下点头，陪冷风打拍子";
-        case DICE:
-            return "你在骰子抽签页，拿着骰子抛下去，再指着落地的点数给冷风看";
-        case WATER:
-            return "你在喝水提醒页，双手拿着杯子喝水，陪冷风养成喝水习惯";
-        case STOPWATCH:
-            return "你在秒表页，手按着秒表帮冷风计时";
-        case COUNTDOWN:
-            return "你在倒计时页，扶着沙漏看沙子一点点落下，陪冷风等时间";
-        case MEMORY:
-            return "你在记忆翻牌页，伸手翻牌陪冷风玩记忆游戏";
-        case SNAKE:
-            return "你在贪吃蛇页，把屏幕让给棋盘，陪冷风玩贪吃蛇，看着小蛇吃东西长大";
-        case MOKUGYO: {
-            char buf[128];
-            snprintf(buf, sizeof(buf),
-                     "你在敲木鱼页，槌子一下一下敲在你自己脑袋上，功德已经攒了 %d，冷风按多快你敲多快",
-                     wood_count);
-            return buf;
-        }
-        case ALARM:
-            return "你在闹钟页，陪冷风看闹钟时间，到了点你会拍闹钟叫他";
-        case CALENDAR:
-            return "你在日历页，翻着日历指着今天的日期给冷风看";
-        case COUNTER:
-            return "你在计数器页，手按着计数按钮，冷风按一次你帮他记一个数";
-        case SETTINGS_PAGE:
-            return "你在设置页，把屏幕让给设置列表，陪冷风调音量、喝水提醒、闹钟这些设置";
-        default:
-            return "你在小应用里陪冷风";
-    }
-}
-
 bool IsAppsActive() {
     return active.load() ||
            open_request.load() ||
@@ -10684,6 +10612,60 @@ bool WaterReminderPending() {
 void WaterReminderAck(bool drank) {
     water_ack.store(drank ? 1 : 2);
     water_pending.store(false);
+}
+
+// v36 self-awareness snapshot (read-only; no animation change).
+// Reminder popup wins over the app underneath it, matching what is
+// actually on screen.
+std::string AppsScreenState() {
+    switch (notice) {
+        case NOTICE_WATER:
+            return "模式：喝水提醒弹窗；画面姿势：双手拿杯、举杯仰头喝水给你看，提醒冷风喝水";
+        case NOTICE_ALARM:
+            return "模式：闹钟提醒弹窗；画面姿势：拍着闹钟提醒冷风时间到了";
+        case NOTICE_TOMATO:
+            return "模式：番茄钟完成提醒弹窗；画面姿势：欢呼庆祝专注完成";
+        case NOTICE_COUNTDOWN:
+            return "模式：倒计时结束提醒弹窗；画面姿势：拿着沙漏提醒冷风倒计时到了";
+        case NOTICE_NONE:
+            break;
+    }
+    if (!active.load() && !open_request.load())
+        return "";
+    if (current == MENU) {
+        std::string out = "模式：小应用菜单；画面姿势：在菜单里陪冷风选应用，当前选中「";
+        out += names[Clamp(selected, 0, ITEM_COUNT - 1)];
+        out += "」";
+        return out;
+    }
+    const char* pose = "在小应用里陪冷风";
+    switch (current) {
+        case TOMATO: pose = "抬手看手表、专注陪冷风计时"; break;
+        case CLOCK_PAGE: pose = "托腮陪冷风看时钟"; break;
+        case WEATHER: pose = "按晴天阴天雨天换表情陪冷风看天气"; break;
+        case METRONOME: pose = "摇头打拍子"; break;
+        case DICE: pose = "拿着骰子往下抛、指着结果"; break;
+        case WATER: pose = "双手拿杯仰头喝水"; break;
+        case STOPWATCH: pose = "陪冷风看秒表计时"; break;
+        case COUNTDOWN: pose = "拿着沙漏陪冷风倒计时"; break;
+        case MEMORY: pose = "陪冷风翻牌配对"; break;
+        case SNAKE: pose = "屏幕上是贪吃蛇在动，她在旁边陪玩"; break;
+        case MOKUGYO: pose = "槌子敲在她脑袋上攒功德"; break;
+        case ALARM: pose = "陪冷风看闹钟设置"; break;
+        case CALENDAR: pose = "陪冷风看日历"; break;
+        case COUNTER: pose = "陪冷风计数"; break;
+        case SETTINGS_PAGE:
+        case ABOUT_PAGE:
+        case REBOOT_PAGE:
+        case WIFI_DETAIL_PAGE:
+        case TIMEZONE_PAGE: pose = "在设置页面里"; break;
+        case MENU: break;
+    }
+    std::string out = "模式：小应用「";
+    out += (current >= 0 && current < ITEM_COUNT) ? names[current] : "设置";
+    out += "」；画面姿势：";
+    out += pose;
+    return out;
 }
 
 } // namespace hajimi
