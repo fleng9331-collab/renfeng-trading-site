@@ -119,7 +119,7 @@ void SetDisplay(const char* status, const char* emotion, const char* chat) {
     if (chat) display->SetChatMessage("assistant", chat);
 }
 
-// ---- v18 high-frame emotion animator (87 frames, 23 states) -------------
+// ---- emotion animator: v37 full set, 60 expressions / 166 frames ----
 // Base emotion last set by server/stock (via OnServerEmotion) and the
 // extra frames to cycle through. Frame list: hajimi-gpt-v18/frame-list.txt
 // (87 unique frames = 45 existing + 42 new <state>_2/_3...; melancholy_3
@@ -151,11 +151,12 @@ char g_override_emotion[24] = "";
 std::atomic<int> g_override_until_s{0};  // seconds since boot
 
 struct EmotionDesc { const char* name; const char* zh; const char* pose; };
-// The 23 base emotions that have asset frames (kFrameSets below).
+// v37: all 60 expressions she can make (23 server labels +
+// 37 more she picks herself via self.face.set_emotion).
 const EmotionDesc kEmotionDescs[] = {
     {"neutral", "平静", "平静地看着冷风，轻轻歪头眨眼"},
-    {"happy", "开心", "开心地笑，还挥手摇晃"},
-    {"laughing", "大笑", "笑得直摇晃"},
+    {"happy", "开心", "开心地真笑，眼睛弯成月牙，还挥手摇晃"},
+    {"laughing", "大笑", "咧嘴大笑，笑得直摇晃"},
     {"greeting", "打招呼", "挥手打招呼"},
     {"loving", "喜欢", "冒着爱心，满脸喜欢"},
     {"sad", "难过", "垂着眼难过，像淋了雨"},
@@ -176,6 +177,43 @@ const EmotionDesc kEmotionDescs[] = {
     {"delicious", "好吃", "吃到好吃的，一脸满足"},
     {"confused", "困惑", "困惑地歪头"},
     {"winking", "眨眼", "俏皮地眨一只眼"},
+    {"smile", "微笑", "眼睛弯成月牙，真心地微笑，双手轻轻合在下巴前"},
+    {"grin", "咧嘴笑", "咧开嘴露齿大笑，双拳开心地举起来"},
+    {"fear", "害怕", "眼睛睁得大大的，双手抓紧胸口，缩着肩膀发抖"},
+    {"disgust", "嫌弃", "皱着鼻子撇嘴，摆手嫌弃"},
+    {"contempt", "不屑", "斜眼瞥人，抬着下巴哼一声，双臂抱胸"},
+    {"curious", "好奇", "探着头睁大眼睛，手指点着下巴，头边冒问号"},
+    {"bored", "无聊", "托着腮半睁着眼，一脸没劲"},
+    {"anxious", "焦虑", "咬着指甲，眼神飘忽，冒冷汗"},
+    {"nervous", "紧张", "双手手指绞在一起，冒汗，笑得勉强"},
+    {"jealous", "吃醋", "鼓着腮帮子斜眼瞪人，双臂抱胸"},
+    {"grateful", "感谢", "双手合十，闭眼温柔地笑，轻轻低头道谢"},
+    {"sorry", "道歉", "低着头双手合十，闭紧眼睛说对不起"},
+    {"determined", "坚定", "眼神坚定，一只拳头高高举起，咧嘴下决心"},
+    {"hopeful", "期待", "双手抱在下巴前，眼睛闪着星星往上看，满是期待"},
+    {"disappointed", "失望", "垂着头叹气，呼出一团气"},
+    {"lonely", "孤单", "抱着自己的手臂低着头，头上飘着小雨云"},
+    {"relieved", "松口气", "擦着额头的汗，闭眼长出一口气"},
+    {"excited", "兴奋", "双臂高高举起，眼睛发亮，张嘴欢呼"},
+    {"annoyed", "烦躁", "双手抓着自己的头发，咬牙，额头冒青筋"},
+    {"worried", "担心", "眉毛拧成八字，双手抓着胸口，眼里含泪"},
+    {"proud", "得意", "抬着下巴闭眼得意，一只手摊开显摆"},
+    {"playful", "调皮", "吐着舌头眨一只眼，比着剪刀手"},
+    {"touched", "感动", "眼里闪着泪光，双手捂着心口，冒着小爱心"},
+    {"helpless", "无奈", "双手摊开耸肩，苦笑着冒汗"},
+    {"speechless", "无语", "半睁着眼面无表情地盯着，头边冒黑线"},
+    {"focused", "专注", "认真地盯着手里的事，咬着笔思考"},
+    {"yawning", "打哈欠", "闭紧眼睛张大嘴打哈欠，手捂着嘴，眼角带泪花"},
+    {"sneezing", "打喷嚏", "闭紧眼睛张大嘴打喷嚏，拿手帕捂着"},
+    {"coughing", "咳嗽", "拳头捂着嘴咳嗽，肩膀缩着"},
+    {"blushing", "脸红", "脸颊红透了，双手捂着脸，低着眼"},
+    {"sweating", "热出汗", "扇着扇子，汗珠直冒，脸热得发红"},
+    {"cold", "冷发抖", "抱紧自己哆嗦，牙齿打颤，脸冻得发青"},
+    {"hungry", "饿", "双手摸着肚子，眼睛没力气，肚子咕咕叫"},
+    {"thirsty", "渴", "伸着舌头，举着空杯子，眼巴巴地想喝水"},
+    {"dizzy", "头晕", "眼睛转成蚊香圈，头边星星直转，手扶着额头"},
+    {"sick", "不舒服", "额头贴着退热贴，嘴里含体温计，虚弱地半睁着眼"},
+    {"stretching", "伸懒腰", "双臂高高举过头伸懒腰，闭眼舒服地笑"},
 };
 
 const EmotionDesc* FindEmotionDesc(const char* name) {
@@ -206,6 +244,7 @@ bool IsFrameName(const char* e) {
         "kissy_2", "kissy_3", "delicious_2", "delicious_3",
         "confused_2", "confused_3", "winking_2", "winking_3",
         "waiting_1", "waiting_2", "waiting_3",
+        "smile", "smile_2", "grin", "grin_2", "fear", "fear_2", "disgust", "disgust_2", "contempt", "contempt_2", "curious", "curious_2", "bored", "bored_2", "anxious", "anxious_2", "nervous", "nervous_2", "jealous", "jealous_2", "grateful", "grateful_2", "sorry", "sorry_2", "determined", "determined_2", "hopeful", "hopeful_2", "disappointed", "disappointed_2", "lonely", "lonely_2", "relieved", "relieved_2", "excited", "excited_2", "annoyed", "annoyed_2", "worried", "worried_2", "proud", "proud_2", "playful", "playful_2", "touched", "touched_2", "helpless", "helpless_2", "speechless", "speechless_2", "focused", "focused_2", "yawning", "yawning_2", "sneezing", "sneezing_2", "coughing", "coughing_2", "blushing", "blushing_2", "sweating", "sweating_2", "cold", "cold_2", "hungry", "hungry_2", "thirsty", "thirsty_2", "dizzy", "dizzy_2", "sick", "sick_2", "stretching", "stretching_2", "grin_3", "excited_3",
     };
     for (const char* f : kFrames) {
         if (strcmp(e, f) == 0) return true;
@@ -222,15 +261,15 @@ const FrameSet kFrameSets[] = {
     // Speaking neutral keeps the gentle head tilt (user-confirmed),
     // slowed to 900ms/step so it reads as a soft sway, not flicker.
     {"neutral", {"neutral_2", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_2", "neutral_blink"}, 8, 900},
-    {"happy", {"happy", "happy_2", "happy_wave", "happy_wave2", "happy_wave", "happy", "happy_shake", "happy_shake2", "happy_shake", "happy"}, 10, 900},
-    {"laughing", {"laughing", "laughing_2", "laughing_shake", "laughing_3", "laughing_shake", "laughing", "laughing_2", "laughing_shake"}, 8, 900},
+    {"happy", {"smile", "smile_2", "happy", "happy_wave", "grin", "happy_wave2", "happy_shake", "smile", "happy_shake2", "happy"}, 10, 900},
+    {"laughing", {"grin", "grin_2", "laughing", "laughing_shake", "grin_3", "laughing_2", "laughing_3", "grin"}, 8, 900},
     {"greeting", {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_wave"}, 6, 900},
     {"loving", {"loving", "loving_heart", "loving_heart2", "loving_2", "loving_heart2", "loving_heart", "loving", "loving_2"}, 8, 1000},
     {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2"}, 8, 1100},
     {"crying", {"crying", "crying_2", "crying_3", "crying_2", "crying", "crying_2", "crying_3", "crying"}, 8, 1000},
     {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "melancholy"}, 8, 1100},
     {"relaxed", {"neutral_2", "neutral", "neutral_blink", "neutral_2", "neutral", "neutral_2"}, 6, 1000},
-    {"sleepy", {"sleepy", "sleepy_2", "sleepy_zzz", "sleepy_zzz2", "sleepy_zzz", "sleepy", "sleepy_2", "sleepy_zzz"}, 8, 1100},
+    {"sleepy", {"yawning", "yawning_2", "sleepy", "sleepy_zzz", "sleepy_zzz2", "sleepy_2", "yawning", "sleepy_zzz"}, 8, 1100},
     {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "thinking", "thinking_2", "thinking"}, 8, 1000},
     {"surprised", {"surprised", "surprised_2", "surprised_3", "surprised_2", "surprised", "surprised_3"}, 6, 900},
     {"shocked", {"shocked", "shocked_2", "shocked_3", "shocked_2", "shocked", "shocked_3"}, 6, 900},
@@ -244,6 +283,43 @@ const FrameSet kFrameSets[] = {
     {"delicious", {"delicious", "delicious_2", "delicious_3", "delicious_2", "delicious", "delicious_3"}, 6, 1000},
     {"confused", {"confused", "confused_2", "confused_3", "confused_2", "confused", "confused_3"}, 6, 1000},
     {"winking", {"winking", "winking_2", "winking_3", "winking_2", "winking", "winking_3"}, 6, 900},
+    {"smile", {"smile", "smile_2", "smile", "happy"}, 4, 900},
+    {"grin", {"grin", "grin_2", "grin_3", "grin_2", "grin", "smile"}, 6, 750},
+    {"fear", {"fear", "fear_2", "fear", "fear_2"}, 4, 900},
+    {"disgust", {"disgust", "disgust_2", "disgust", "disgust_2"}, 4, 900},
+    {"contempt", {"contempt", "contempt_2", "contempt", "contempt_2"}, 4, 900},
+    {"curious", {"curious", "curious_2", "curious", "curious_2"}, 4, 900},
+    {"bored", {"bored", "bored_2", "bored", "bored_2"}, 4, 900},
+    {"anxious", {"anxious", "anxious_2", "anxious", "anxious_2"}, 4, 900},
+    {"nervous", {"nervous", "nervous_2", "nervous", "nervous_2"}, 4, 900},
+    {"jealous", {"jealous", "jealous_2", "jealous", "jealous_2"}, 4, 900},
+    {"grateful", {"grateful", "grateful_2", "grateful", "grateful_2"}, 4, 900},
+    {"sorry", {"sorry", "sorry_2", "sorry", "sorry_2"}, 4, 900},
+    {"determined", {"determined", "determined_2", "determined", "determined_2"}, 4, 900},
+    {"hopeful", {"hopeful", "hopeful_2", "hopeful", "hopeful_2"}, 4, 900},
+    {"disappointed", {"disappointed", "disappointed_2", "disappointed", "disappointed_2"}, 4, 900},
+    {"lonely", {"lonely", "lonely_2", "lonely", "lonely_2"}, 4, 900},
+    {"relieved", {"relieved", "relieved_2", "relieved", "relieved_2"}, 4, 900},
+    {"excited", {"excited", "excited_2", "excited_3", "excited_2", "excited", "excited_3"}, 6, 750},
+    {"annoyed", {"annoyed", "annoyed_2", "annoyed", "annoyed_2"}, 4, 900},
+    {"worried", {"worried", "worried_2", "worried", "worried_2"}, 4, 900},
+    {"proud", {"proud", "proud_2", "proud", "proud_2"}, 4, 900},
+    {"playful", {"playful", "playful_2", "playful", "playful_2"}, 4, 900},
+    {"touched", {"touched", "touched_2", "touched", "touched_2"}, 4, 900},
+    {"helpless", {"helpless", "helpless_2", "helpless", "helpless_2"}, 4, 900},
+    {"speechless", {"speechless", "speechless_2", "speechless", "speechless_2"}, 4, 900},
+    {"focused", {"focused", "focused_2", "focused", "focused_2"}, 4, 900},
+    {"yawning", {"yawning", "yawning_2", "yawning", "sleepy"}, 4, 900},
+    {"sneezing", {"sneezing", "sneezing_2", "sneezing", "sneezing_2"}, 4, 750},
+    {"coughing", {"coughing", "coughing_2", "coughing", "coughing_2"}, 4, 750},
+    {"blushing", {"blushing", "blushing_2", "blushing", "blushing_2"}, 4, 900},
+    {"sweating", {"sweating", "sweating_2", "sweating", "sweating_2"}, 4, 900},
+    {"cold", {"cold", "cold_2", "cold", "cold_2"}, 4, 900},
+    {"hungry", {"hungry", "hungry_2", "hungry", "hungry_2"}, 4, 900},
+    {"thirsty", {"thirsty", "thirsty_2", "thirsty", "thirsty_2"}, 4, 900},
+    {"dizzy", {"dizzy", "dizzy_2", "dizzy", "dizzy_2"}, 4, 900},
+    {"sick", {"sick", "sick_2", "sick", "sick_2"}, 4, 900},
+    {"stretching", {"stretching", "stretching_2", "stretching", "stretching_2"}, 4, 900},
 };
 
 // v25 state-separated animator (single animator; apps animator OFF).
@@ -282,6 +358,7 @@ constexpr int64_t kBlinkMs = 220;
 
 struct TimedFrame { const char* frame; int ms; };
 const TimedFrame kRestCycle[] = {
+    {"yawning", 2600}, {"yawning_2", 2400},
     {"sleepy_zzz", 3000}, {"sleepy_zzz2", 3200},
     {"sleepy_2", 2600}, {"melancholy_3", 3000},
     {"melancholy2", 2800}, {"sleepy", 2600},
@@ -667,6 +744,17 @@ void StopLocalSong() {
 bool IsLocalSongPlaying() { return g_playing.load(); }
 
 void OnServerEmotion(const char* emotion) {
+    // v37: map extra server labels onto the full expression set.
+    static const struct { const char* from; const char* to; } kAlias[] = {
+        {"fearful", "fear"}, {"disgusted", "disgust"},
+        {"joyful", "grin"}, {"smiling", "smile"}, {"tired", "yawning"},
+        {"shy", "blushing"}, {"proud", "proud"}, {"bored", "bored"},
+    };
+    if (emotion) {
+        for (const auto& a : kAlias) {
+            if (strcmp(emotion, a.from) == 0) { emotion = a.to; break; }
+        }
+    }
     if (IsGameActive() || IsAppsActive()) return;  // v14/v15 animator paused
     if (!emotion || g_applying_frame.load() || IsFrameName(emotion)) return;
     if (strcmp(g_base_emotion, emotion) == 0) return;
@@ -715,6 +803,7 @@ std::string ScreenStateText() {
         }
         out += buf;
     }
+    out += "；你一共会 60 种表情：平静、开心、大笑、打招呼、喜欢、难过、哭、忧郁、放松、困、思考、惊讶、震惊、生气、好笑、傻乐、酷、自信、害羞、亲亲、好吃、困惑、眨眼、微笑、咧嘴笑、害怕、嫌弃、不屑、好奇、无聊、焦虑、紧张、吃醋、感谢、道歉、坚定、期待、失望、孤单、松口气、兴奋、烦躁、担心、得意、调皮、感动、无奈、无语、专注、打哈欠、打喷嚏、咳嗽、脸红、热出汗、冷发抖、饿、渴、头晕、不舒服、伸懒腰。想做哪种就用表情工具选，不要只嘴上说";
     out += "。这是你自己此刻在屏幕上的真实样子，回答时自然带出即可，不要提工具或程序。";
     return out;
 }
@@ -722,10 +811,7 @@ std::string ScreenStateText() {
 bool SetSelfEmotion(const char* emotion, std::string* msg) {
     const EmotionDesc* d = FindEmotionDesc(emotion);
     if (!d) {
-        *msg = "emotion 必须是这 23 种之一：neutral/happy/laughing/"
-               "greeting/loving/sad/crying/melancholy/relaxed/sleepy/"
-               "thinking/surprised/shocked/angry/funny/silly/cool/"
-               "confident/embarrassed/kissy/delicious/confused/winking";
+        *msg = "emotion 必须是这 60 种之一：neutral/happy/laughing/greeting/loving/sad/crying/melancholy/relaxed/sleepy/thinking/surprised/shocked/angry/funny/silly/cool/confident/embarrassed/kissy/delicious/confused/winking/smile/grin/fear/disgust/contempt/curious/bored/anxious/nervous/jealous/grateful/sorry/determined/hopeful/disappointed/lonely/relieved/excited/annoyed/worried/proud/playful/touched/helpless/speechless/focused/yawning/sneezing/coughing/blushing/sweating/cold/hungry/thirsty/dizzy/sick/stretching";
         return false;
     }
     if (IsGameActive() || IsAppsActive()) {
@@ -775,10 +861,8 @@ void RegisterMusicTools() {
         });
     mcp.AddTool("self.face.set_emotion",
         "给你自己选一个表情，屏幕上的你会做出这个表情并保持几秒后自动恢复。想表达情绪、做表情时调用，不要只嘴上说。"
-        "emotion 必须是这 23 种之一：neutral平静、happy开心、laughing大笑、greeting打招呼、loving喜欢、sad难过、"
-        "crying哭、melancholy忧郁、relaxed放松、sleepy困打哈欠、thinking思考、surprised惊讶、shocked震惊、angry生气、"
-        "funny好笑、silly傻乐、cool酷、confident自信、embarrassed害羞、kissy亲亲、delicious好吃、confused困惑、winking眨眼。"
-        "比如冷风让你笑一个就选 happy/laughing，让你打哈欠就选 sleepy，被夸了可以选 embarrassed。选完你就知道自己在做什么表情，自然说话，不要播报你换了表情。",
+        "emotion 必须是这 60 种之一：neutral平静、happy开心、laughing大笑、greeting打招呼、loving喜欢、sad难过、crying哭、melancholy忧郁、relaxed放松、sleepy困、thinking思考、surprised惊讶、shocked震惊、angry生气、funny好笑、silly傻乐、cool酷、confident自信、embarrassed害羞、kissy亲亲、delicious好吃、confused困惑、winking眨眼、smile微笑、grin咧嘴笑、fear害怕、disgust嫌弃、contempt不屑、curious好奇、bored无聊、anxious焦虑、nervous紧张、jealous吃醋、grateful感谢、sorry道歉、determined坚定、hopeful期待、disappointed失望、lonely孤单、relieved松口气、excited兴奋、annoyed烦躁、worried担心、proud得意、playful调皮、touched感动、helpless无奈、speechless无语、focused专注、yawning打哈欠、sneezing打喷嚏、coughing咳嗽、blushing脸红、sweating热出汗、cold冷发抖、hungry饿、thirsty渴、dizzy头晕、sick不舒服、stretching伸懒腰。"
+"比如冷风让你笑一个就选 smile/grin/laughing，让你打哈欠就选 yawning，困了选 sleepy，被夸了选 blushing/embarrassed，害怕选 fear，饿了选 hungry。说话时你的表情会自动跟随说话的情绪；这 60 种里服务器标签之外的，靠你自己选。选完你就知道自己在做什么表情，自然说话，不要播报你换了表情。",
         PropertyList({
             Property("emotion", kPropertyTypeString),
         }),
