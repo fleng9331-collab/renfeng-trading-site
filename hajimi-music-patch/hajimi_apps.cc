@@ -6792,18 +6792,27 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     int girl_size, girl_x, girl_y;
     if (home) {
         girl_size = 116; girl_x = 6; girl_y = 4;
-    } else if (scene == GS_COUNTDOWN && h > 100) {
-        // v30 countdown redesign: she fills the screen holding the
-        // hourglass; no header bar, no progress ring, no side prop.
-        girl_size = 124; girl_x = 2; girl_y = 4;
+    } else if (h > 100) {
+        // v30 full-screen layout for every small app: she is big
+        // and centred, info sits below/around her, no left-squeezed
+        // girl + empty right panel.
+        if (scene == GS_COUNTDOWN) {
+            girl_size = 124; girl_x = 2; girl_y = 4;
+        } else if (scene == GS_DICE) {
+            girl_size = 104; girl_x = 0; girl_y = 4;
+        } else if (scene == GS_WOOD) {
+            girl_size = 116; girl_x = 6; girl_y = 2;
+        } else {
+            girl_size = 112; girl_x = 8; girl_y = 2;
+        }
     } else if (strip) {
-        girl_size = h - 2; girl_x = 3; girl_y = 1;
+        girl_size = h - 2; girl_x = (w - girl_size) / 2; girl_y = 1;
     } else {
-        girl_size = h - 2; girl_x = 0; girl_y = 1;  // v30: bigger, sharper
+        girl_size = h - 2; girl_x = 0; girl_y = 1;
     }
-    const int prop = strip ? h - 8 : 46;
-    const int prop_x = w - prop - 6;
-    const int prop_y = strip ? 4 : (h - prop) / 2;
+    const int prop = strip ? h - 8 : (h > 100 ? 34 : 46);
+    const int prop_x = w - prop - 4;
+    const int prop_y = strip ? 4 : (h > 100 ? 6 : (h - prop) / 2);
 
     // v29 pose selection: every app has her own hand/body action.
     // Pose swaps happen at the bottom of a brief squash dip so the
@@ -7047,17 +7056,14 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         if (scene == GS_TOMATO) {
             icon(prop_x, prop_y, prop, TOMATO,
                  (100 - percent) * 360 / 100, -1);
-            // progress dots around the tomato, lit as time passes
+            // progress dots arc under her, lit as time passes
             for (int i = 0; i < 12; ++i) {
                 const float ang =
-                    (i * 30 - 90) * 3.14159265f / 180.0f;
-                const int dx = pcx + static_cast<int>(
-                    cosf(ang) * (prop / 2 + 5));
-                const int dy = pcy + static_cast<int>(
-                    sinf(ang) * (prop / 2 + 5));
+                    (200.0f - i * 14.5f) * 3.14159265f / 180.0f;
+                const int dx = 64 + static_cast<int>(cosf(ang) * 58.0f);
+                const int dy = 62 - static_cast<int>(sinf(ang) * 54.0f);
                 const bool lit = (100 - percent) * 12 / 100 > i;
-                px.Circle(dx, dy, lit ? 2 : 1,
-                          lit ? RED : LINE);
+                px.Circle(dx, dy, lit ? 2 : 1, lit ? RED : LINE);
             }
         } else {
             // v30: no progress ring. She holds the hourglass
@@ -7087,7 +7093,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             GirlZzz(px, pcx + 22, prop_y - 4, 3, SKY);
         } else if (running) {
             const int tw = static_cast<int>(sec * 2) % 2;
-            GirlSparkle(px, prop_x - 4, prop_y + 8 + tw * 3, 3,
+            GirlSparkle(px, 14, 16 + tw * 3, 3,
                         GOLD);
         }
         break;
@@ -7154,8 +7160,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                     const float fall = fmodf(
                         sec * (snow ? 0.35f : 0.8f) +
                         i * 0.17f, 1.0f);
-                    const int dx = girl_x + girl_size + 2 +
-                                   (i * 9) % 34;
+                    const int dx = 6 + (i * 19) % 116;
                     const int dy = 4 + static_cast<int>(
                         fall * (h - 14));
                     if (snow) px.Circle(dx, dy, 2, SKY);
@@ -7163,15 +7168,15 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                 }
                 // puddle ripple
                 const float rip = fmodf(sec * 0.7f, 1.0f);
-                px.RawRect(pcx - 4 - static_cast<int>(rip * 12),
+                px.RawRect(64 - 4 - static_cast<int>(rip * 12),
                            h - 8,
                            8 + static_cast<int>(rip * 24), 3,
                            BlendColor(SKY, bg,
                                       static_cast<int>(rip * 200)),
                            2);
             } else if (code == 0) {
-                GirlSparkle(px, prop_x - 2, prop_y + 6, 4, GOLD);
-                GirlSparkle(px, pcx + 16, prop_y + prop - 4, 3,
+                GirlSparkle(px, 14, 14, 4, GOLD);
+                GirlSparkle(px, 112, 52, 3,
                             ORANGE);
             }
         }
@@ -7202,23 +7207,20 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         const float turns =
             static_cast<float>(elapsed10 % 600) / 600.0f;
         for (int i = 0; i < 24; ++i) {
-            const float ang = i * 6.2831853f / 24.0f;
+            const float ang =
+                (195.0f - i * 6.5f) * 3.14159265f / 180.0f;
             const bool lit = turns * 24.0f > i;
-            px.Circle(pcx + static_cast<int>(sinf(ang) * 19.0f),
-                      pcy - static_cast<int>(cosf(ang) * 19.0f),
+            px.Circle(64 + static_cast<int>(cosf(ang) * 59.0f),
+                      64 - static_cast<int>(sinf(ang) * 56.0f),
                       lit ? 2 : 1, lit ? BLUE : LINE);
         }
-        px.Circle(pcx, pcy, 3, RED);
         if (running) {
             // waving lap flag beside the watch
             const int wave = static_cast<int>(
                 sinf(sec * 6.2831853f / 0.8f) * 3.0f);
-            px.Line(prop_x - 6, prop_y + 26, prop_x - 6,
-                    prop_y + 6, BROWN, 2);
-            px.Line(prop_x - 6, prop_y + 7,
-                    prop_x + 6, prop_y + 10 + wave, PINK, 5);
-            px.Line(prop_x - 6, prop_y + 13,
-                    prop_x + 6, prop_y + 16 + wave, PINK, 5);
+            px.Line(12, 34, 12, 12, BROWN, 2);
+            px.Line(12, 13, 25, 16 + wave, PINK, 5);
+            px.Line(12, 19, 25, 22 + wave, PINK, 5);
         }
         break;
     }
@@ -7227,31 +7229,58 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         // she flips the card herself (POSE_CARD_FLIP); hearts
         // for matched pairs on the right
         for (int i = 0; i < pairs && i < 4; ++i)
-            GirlHeart(px, girl_x + girl_size + 16 + i * 16,
-                      h / 2 + 2, 5, i % 2 ? RED : PINK);
+            GirlHeart(px, 96 + (i % 2) * 18,
+                      16 + (i / 2) * 20, 5, i % 2 ? RED : PINK);
         if (pairs == 4)
-            GirlSparkle(px, girl_x + girl_size + 12, 10, 4, GOLD);
+            GirlSparkle(px, 16, 14, 4, GOLD);
         break;
     }
     case GS_WOOD: {
+        // v30: she alone centre-screen knocking; sound-wave rings,
+        // notes, stars and a floating +1 all sync to the hit.
         const int64_t age = now - wood_hit;
-        const int fx = girl_x + girl_size * 58 / 100;
-        const int fy = girl_y + girl_size * 80 / 100;
-        if (age >= 0 && age < 650) {
-            const float rip =
-                static_cast<float>(age) / 650.0f;
-            const int rr = 8 + static_cast<int>(rip * 26.0f);
+        const int fx = girl_x + girl_size * 42 / 100;
+        const int fy = girl_y + girl_size * 82 / 100;
+        if (age >= 0 && age < 950) {
+            const float rip = static_cast<float>(age) / 950.0f;
+            for (int ring = 0; ring < 2; ++ring) {
+                const float rr01 = rip - ring * 0.28f;
+                if (rr01 < 0.0f || rr01 > 1.0f) continue;
+                const int rr = 10 + static_cast<int>(rr01 * 44.0f);
+                const uint32_t col = BlendColor(
+                    GOLD, bg, static_cast<int>(rr01 * 215.0f));
+                for (int i = 0; i < 28; ++i) {
+                    const float ang = i * 6.2831853f / 28.0f;
+                    px.Circle(fx + static_cast<int>(cosf(ang) * rr),
+                              fy + static_cast<int>(sinf(ang) * rr * 0.62f),
+                              1, col);
+                }
+            }
+            // floating +1 beside the fish
+            const int py_y = fy - 26 - static_cast<int>(rip * 22.0f);
             const uint32_t col = BlendColor(
-                GOLD, bg, static_cast<int>(rip * 210.0f));
-            px.Line(fx - rr, fy - rr / 2, fx - rr + 4,
-                    fy - rr / 2 - 4, col, 2);
-            px.Line(fx + rr, fy - rr / 2, fx + rr - 4,
-                    fy - rr / 2 - 4, col, 2);
-            px.Circle(fx, fy - 14 -
-                      static_cast<int>(rip * 8.0f), 2, col);
+                ORANGE, bg, static_cast<int>(rip * 160.0f));
+            px.Line(fx + 30, py_y, fx + 40, py_y, col, 3);
+            px.Line(fx + 35, py_y - 5, fx + 35, py_y + 5, col, 3);
+            px.Line(fx + 46, py_y - 5, fx + 46, py_y + 5, col, 3);
+            // music notes drifting up both sides
+            for (int side = -1; side <= 1; side += 2) {
+                const int nx = 64 + side * 48;
+                const int ny = 58 - static_cast<int>(rip * 26.0f) +
+                               (side > 0 ? 8 : 0);
+                px.Circle(nx, ny, 3, side > 0 ? PINK : BLUE);
+                px.Line(nx + 3, ny, nx + 3, ny - 11,
+                        side > 0 ? PINK : BLUE, 2);
+                px.Line(nx + 3, ny - 11, nx + 8, ny - 8,
+                        side > 0 ? PINK : BLUE, 2);
+            }
+            GirlSparkle(px, 16, 24 - static_cast<int>(rip * 8.0f),
+                        3, GOLD);
+            GirlSparkle(px, 112, 34 - static_cast<int>(rip * 8.0f),
+                        3, PINK);
         }
         if (param > 0 && param % 10 == 0 && age >= 0 && age < 900)
-            GirlHeart(px, fx + 26, fy - 24, 5, PINK);
+            GirlHeart(px, 108, 14, 5, PINK);
         break;
     }
     case GS_ALARM: {
@@ -7285,7 +7314,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                       pulse > 0.6f ? 4 : 3, RED);
             px.Circle(w - 22, h / 2, 2, WHITE);
         }
-        GirlSparkle(px, girl_x + girl_size + 14, 10, 3, GOLD);
+        GirlSparkle(px, 112, 12, 3, GOLD);
         break;
     }
     case GS_COUNTER: {
@@ -7293,13 +7322,13 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         if (age >= 0 && age < 700) {
             const float rise =
                 static_cast<float>(age) / 700.0f;
-            const int px_x = girl_x + girl_size + 22;
-            const int py_y = 22 - static_cast<int>(rise * 12.0f);
+            const int px_x = 104;
+            const int py_y = 34 - static_cast<int>(rise * 16.0f);
             // "+1" pop beside her counter
             px.Line(px_x - 5, py_y, px_x + 5, py_y, PINK, 3);
             px.Line(px_x, py_y - 5, px_x, py_y + 5, PINK, 3);
-            GirlSparkle(px, px_x + 22, py_y + 8, 3, GOLD);
-            GirlSparkle(px, px_x + 30, py_y + 22, 4, PINK);
+            GirlSparkle(px, 16, py_y + 10, 3, GOLD);
+            GirlSparkle(px, 114, py_y + 26, 4, PINK);
         }
         break;
     }
@@ -8331,13 +8360,13 @@ static void RenderTimer(int64_t now, bool is_tomato) {
     FormatTimer(text, sizeof(text), left);
 
     if (is_tomato) {
-        Header(TOMATO, title);
-        ui.art[1].Put(0, 26, 128, 68, GRAPH_GIRL,
+        ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL,
                       GS_TOMATO, param,
                       static_cast<int>((now / 50) % 100000));
-        Number(text, 96, 3, RED);
-        Progress(126, percent, RED);
-        Footer(timer.finished ? "#下一轮 ↑重置" : "#启停 ↑重置");
+        Number(text, 122, 2, RED, -1, 34);
+        ui.text[15].Put(66, 121, 62, 20,
+                        timer.finished ? "#下一轮" : "#启停 ↑重置",
+                        MUTED);
     } else {
         // v30 countdown redesign: no top white header bar, no
         // hourglass icon, no progress ring/bar. She fills the
@@ -8361,21 +8390,16 @@ static void RenderTimer(int64_t now, bool is_tomato) {
 // -----------------------------------------------------------------------------
 
 static void RenderClock(int64_t now) {
-    Header(CLOCK_PAGE, "时钟");
 
     const TimeZoneEntry& zone =
         timezones[pref.timezone_index];
 
-    char offset[24];
-
-    FormatZoneOffset(offset, sizeof(offset), zone.offset_minutes);
 
     if (!clock_data.zoned_valid) {
-        ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_CLOCK, -1,
+        ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, -1,
                       static_cast<int>((now / 50) % 100000));
-        ui.text[1].Fit(0, 92, 128, 22, zone.name, INK);
-        Number("--:--:--", 112, 2, MUTED);
-        Footer("尚未校时");
+        ui.text[1].Fit(0, 114, 128, 20, zone.name, INK);
+        Number("--:--:--", 134, 2, MUTED);
         return;
     }
 
@@ -8384,7 +8408,7 @@ static void RenderClock(int64_t now) {
     int seconds =
         t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
 
-    ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_CLOCK, seconds,
+    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, seconds,
                   static_cast<int>((now / 50) % 100000));
 
     char time_text[32];
@@ -8395,15 +8419,15 @@ static void RenderClock(int64_t now) {
              t.tm_hour, t.tm_min, t.tm_sec);
 
     snprintf(date_text, sizeof(date_text),
-             "%s %s %04d-%02d-%02d",
-             zone.name, offset,
-             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+             "%s %02d-%02d",
+             zone.name, t.tm_mon + 1, t.tm_mday);
 
-    Number(time_text, 92, 3, INK);
+    Number(time_text, 113, 3, INK);
 
-    ui.text[1].Fit(0, 119, 128, 18, date_text, BLUE);
-
-    Footer(weekday_names[Clamp(t.tm_wday, 0, 6)]);
+    char date_line[80];
+    snprintf(date_line, sizeof(date_line), "%s %s", date_text,
+             weekday_names[Clamp(t.tm_wday, 0, 6)]);
+    ui.text[1].Fit(0, 141, 128, 18, date_line, BLUE);
 }
 
 // -----------------------------------------------------------------------------
@@ -8416,23 +8440,19 @@ static void RenderWeather(int64_t now) {
     const City& city = cities[pref.city];
     const WeatherCache& cache = weather_cache[pref.city];
 
-    ui.box[0].Put(0, 0, 128, 24, WHITE);
-    ui.box[1].Put(0, 24, 128, 1, LINE);
-
-    ui.text[0].Fit(1, 0, 126, 24, city.name, INK);
-
+    
     const char* condition = WeatherName(cache.code);
 
     const int param = weather_loading ? 1
         : cache.temperature == -999 ? 0
         : cache.code + 2;
-    ui.art[1].Put(0, 25, 128, 62, GRAPH_GIRL, GS_WEATHER, param,
+    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_WEATHER, param,
                   static_cast<int>((now / 50) % 100000));
 
     if (weather_loading) {
-        ui.text[1].Put(0, 88, 128, 24, "获取中", BLUE);
+        ui.text[1].Put(0, 114, 128, 22, "获取中", BLUE);
     } else if (cache.temperature == -999) {
-        ui.text[1].Put(0, 88, 128, 24, "暂无数据", MUTED);
+        ui.text[1].Put(0, 114, 128, 22, "暂无数据", MUTED);
     } else {
         char line[64];
         snprintf(line, sizeof(line), "%s %d",
@@ -8440,9 +8460,9 @@ static void RenderWeather(int64_t now) {
                  cache.temperature);
         int number_width = Clamp(MeasureText(line), 20, 90);
         int start_x = (128 - number_width - 18) / 2;
-        ui.text[1].Fit(start_x, 88, number_width + 2, 24,
+        ui.text[1].Fit(start_x, 113, number_width + 2, 24,
                        line, INK);
-        ui.art[2].Put(start_x + number_width + 3, 91, 18, 18,
+        ui.art[2].Put(start_x + number_width + 3, 116, 18, 18,
                       GRAPH_CELSIUS);
     }
 
@@ -8456,12 +8476,10 @@ static void RenderWeather(int64_t now) {
                  city.name, local.tm_hour, local.tm_min,
                  weekday_names[Clamp(local.tm_wday, 0, 6)]);
 
-        ui.text[3].Fit(1, 113, 126, 22, time_week, BLUE);
+        ui.text[3].Fit(1, 138, 126, 20, time_week, BLUE);
     } else {
-        ui.text[3].Put(0, 113, 128, 22, "尚未校时", MUTED);
+        ui.text[3].Put(0, 138, 128, 20, "尚未校时 ↑↓城市", MUTED);
     }
-
-    Footer("↑↓城市 #刷新");
 }
 
 // -----------------------------------------------------------------------------
@@ -8562,13 +8580,12 @@ static void RenderDice(int64_t now) {
         "掷骰子", "抽签", "随机数"
     };
 
-    Header(DICE, modes[dice_mode]);
 
     const int shown = dice_rolling ? dice_display : dice_result;
     const int state = dice_rolling ? 1 : (dice_result > 0 ? 2 : 0);
     const int param = dice_mode * 100000 +
                       (shown > 0 ? shown : 0) * 10 + state;
-    ui.art[1].Put(0, 26, 128, 72, GRAPH_GIRL, GS_DICE, param,
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_DICE, param,
                   static_cast<int>((now / 50) % 100000));
 
     char text[24];
@@ -8578,9 +8595,8 @@ static void RenderDice(int64_t now) {
     else
         snprintf(text, sizeof(text), "%d", shown);
 
-    Number(text, 101, 3, dice_rolling ? ORANGE : BLUE);
-
-    Footer("↑↓切换 #抽取");
+    Number(text, 122, 2, dice_rolling ? ORANGE : BLUE, -1, 34);
+    ui.text[15].Put(66, 121, 62, 20, "↑↓切换 #抽取", MUTED);
 }
 
 // ----------------------------------------------------------------------------
@@ -8588,13 +8604,12 @@ static void RenderDice(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderWater(int64_t now) {
-    Header(WATER, pref.water ? "提醒已开" : "提醒已关");
 
     const int param = pref.water
         ? 1 + Clamp(static_cast<int>(
                 (water_due - now + 59999) / 60000), 0, 999)
         : 0;
-    ui.art[1].Put(0, 26, 128, 74, GRAPH_GIRL, GS_WATER, param,
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WATER, param,
                   static_cast<int>((now / 50) % 100000));
 
     char text[48];
@@ -8610,9 +8625,8 @@ static void RenderWater(int64_t now) {
         snprintf(text, sizeof(text), "间隔45分钟");
     }
 
-    ui.text[1].Put(0, 104, 128, 25, text, BLUE);
-
-    Footer("↓开关 #已喝");
+    ui.text[1].Put(0, 120, 84, 22, text, BLUE);
+    ui.text[15].Put(86, 121, 42, 20, "↓ #已喝", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8620,14 +8634,13 @@ static void RenderWater(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderStopwatch(int64_t now) {
-    Header(STOPWATCH, "秒表");
 
     int64_t elapsed = stopwatch.Value(now);
 
     const int param =
         static_cast<int>((elapsed / 100) % 100000) +
         (stopwatch.running ? 100000 : 0);
-    ui.art[1].Put(0, 26, 128, 64, GRAPH_GIRL, GS_STOPWATCH,
+    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_STOPWATCH,
                   param,
                   static_cast<int>((now / 50) % 100000));
 
@@ -8635,7 +8648,7 @@ static void RenderStopwatch(int64_t now) {
 
     FormatStopwatch(time_text, sizeof(time_text), elapsed);
 
-    Number(time_text, 92, 3, stopwatch.running ? GREEN : INK);
+    Number(time_text, 113, 3, stopwatch.running ? GREEN : INK);
 
     char lap_text[48];
 
@@ -8652,9 +8665,8 @@ static void RenderStopwatch(int64_t now) {
         snprintf(lap_text, sizeof(lap_text), "#启停");
     }
 
-    ui.text[1].Put(0, 119, 128, 18, lap_text, MUTED);
-
-    Footer("↑清零 ↓记圈");
+    ui.text[1].Put(0, 141, 70, 18, lap_text, MUTED);
+    ui.text[15].Put(72, 141, 56, 18, "↑清零 ↓记圈", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8673,17 +8685,16 @@ static void RenderMemory(int64_t now) {
     else
         snprintf(title, sizeof(title), "配对%d组", memory.pairs);
 
-    Header(MEMORY, title);
 
     const int param = memory.pairs +
         (memory.hide_at ? 100 : 0) +
         (memory.first >= 0 ? 200 : 0);
-    ui.art[1].Put(0, 26, 128, 38, GRAPH_GIRL, GS_MEMORY, param,
+    ui.art[1].Put(0, 0, 128, 56, GRAPH_GIRL, GS_MEMORY, param,
                   static_cast<int>((now / 50) % 100000));
 
     for (int i = 0; i < 8; ++i) {
         int x = 3 + (i % 4) * 31;
-        int y = 66 + (i / 4) * 34;
+        int y = 60 + (i / 4) * 34;
 
         int progress = memory.flip[i];
         int width = 27;
@@ -8702,7 +8713,7 @@ static void RenderMemory(int64_t now) {
 
         int bx = x + (27 - width) / 2;
 
-        ui.box[2 + i].Put(bx, y, width, 32,
+        ui.box[2 + i].Put(bx, y, width, 30,
                           background, 6,
                           chosen ? PINK :
                           memory.matched[i] ? GREEN : BLUE,
@@ -8712,7 +8723,7 @@ static void RenderMemory(int64_t now) {
             int size = Smaller(21, width - 2);
 
             int ax = x + (27 - size) / 2;
-            int ay = y + (32 - size) / 2;
+            int ay = y + (30 - size) / 2;
 
             ui.art[2 + i].Icon(
                 ax, ay, size,
@@ -8792,9 +8803,8 @@ static void RenderSnake() {
 // -----------------------------------------------------------------------------
 
 static void RenderWood(int64_t now) {
-    Header(MOKUGYO, "敲木鱼");
 
-    ui.art[1].Put(0, 26, 128, 70, GRAPH_GIRL, GS_WOOD,
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WOOD,
                   wood_count % 10000,
                   static_cast<int>((now / 50) % 100000));
 
@@ -8804,10 +8814,9 @@ static void RenderWood(int64_t now) {
 
     snprintf(text, sizeof(text), "%d", wood_count);
 
-    Number(text, 98, 3,
-           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN);
-
-    Footer("#敲击 ↑清零");
+    Number(text, 122, 2,
+           elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN, -1, 34);
+    ui.text[15].Put(66, 121, 62, 20, "功德 #敲击", MUTED);
 }
 
 // -----------------------------------------------------------------------------
@@ -8815,11 +8824,10 @@ static void RenderWood(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderAlarm(int64_t now) {
-    Header(ALARM, pref.alarm ? "闹钟已开" : "闹钟已关");
 
     const int param = pref.alarm_hour * 60 + pref.alarm_minute +
         (pref.alarm ? 2000 : 0);
-    ui.art[1].Put(0, 26, 128, 62, GRAPH_GIRL, GS_ALARM, param,
+    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_ALARM, param,
                   static_cast<int>((now / 50) % 100000));
 
     char text[24];
@@ -8827,12 +8835,10 @@ static void RenderAlarm(int64_t now) {
     snprintf(text, sizeof(text), "%02d:%02d",
              pref.alarm_hour, pref.alarm_minute);
 
-    Number(text, 90, 4, INK, alarm_field);
+    Number(text, 114, 4, INK, alarm_field);
 
     ui.box[4].Put(alarm_field == 0 ? 14 : 70,
-                  128, 44, 4, PINK, 2);
-
-    Footer("↑↓调整 #切换");
+                  152, 44, 4, PINK, 2);
 }
 
 // -----------------------------------------------------------------------------
@@ -8847,7 +8853,6 @@ static void RenderCalendar(int64_t now) {
 
     snprintf(text, sizeof(text), "%04d-%02d", year, month);
 
-    Header(CALENDAR, text);
 
     int today = 0;
 
@@ -8858,7 +8863,7 @@ static void RenderCalendar(int64_t now) {
         today = clock_data.value.tm_mday;
     }
 
-    ui.art[1].Put(0, 26, 128, 36, GRAPH_GIRL, GS_CALENDAR,
+    ui.art[1].Put(0, 0, 128, 54, GRAPH_GIRL, GS_CALENDAR,
                   month * 32 + today,
                   static_cast<int>((now / 50) % 100000));
 
@@ -8867,12 +8872,12 @@ static void RenderCalendar(int64_t now) {
     };
 
     for (int i = 0; i < 7; ++i) {
-        ui.text[1 + i].Put(8 + i * 16, 62, 16, 16,
+        ui.text[1 + i].Put(8 + i * 16, 56, 16, 16,
                            week[i],
                            i == 0 || i == 6 ? PINK : MUTED);
     }
 
-    ui.art[2].Put(8, 78, 112, 78,
+    ui.art[2].Put(8, 72, 112, 84,
                   GRAPH_MONTH, year, month, today);
 }
 
@@ -8881,9 +8886,8 @@ static void RenderCalendar(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void RenderCounter(int64_t now) {
-    Header(COUNTER, "计数器");
 
-    ui.art[1].Put(0, 26, 128, 66, GRAPH_GIRL, GS_COUNTER,
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_COUNTER,
                   pref.counter % 10000,
                   static_cast<int>((now / 50) % 100000));
 
@@ -8893,10 +8897,9 @@ static void RenderCounter(int64_t now) {
 
     snprintf(text, sizeof(text), "%d", pref.counter);
 
-    Number(text, 94, pref.counter < 10000 ? 4 : 3,
-           elapsed < 200 ? GREEN : BLUE);
-
-    Footer("↑↓加减 #清零");
+    Number(text, 120, pref.counter < 10000 ? 3 : 2,
+           elapsed < 200 ? GREEN : BLUE, -1, 40);
+    ui.text[15].Put(80, 122, 48, 20, "↑↓加减", MUTED);
 }
 
 // -----------------------------------------------------------------------------
