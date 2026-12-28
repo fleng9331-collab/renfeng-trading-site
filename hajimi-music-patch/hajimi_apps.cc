@@ -10509,7 +10509,7 @@ std::string AppsScreenDesc() {
         return tomato_rest ? "番茄钟休息结束，你在庆祝提醒冷风回来专注"
                            : "番茄钟专注完成，你开心地庆祝，提醒冷风休息一下";
     if (notice == NOTICE_COUNTDOWN)
-        return "倒计时结束了，你拿着沙漏提醒冷风时间到啦";
+        return "倒计时结束了，你举手欢呼提醒冷风时间到啦";
     if (!inside) return "";
     switch (current) {
         case MENU:
@@ -10521,7 +10521,7 @@ std::string AppsScreenDesc() {
                 ? "你在番茄钟休息时间，抬手看手表陪冷风休息"
                 : "你在番茄钟专注时间，认真陪冷风专注，偶尔抬手看手表看还剩多久";
         case CLOCK_PAGE:
-            return "你在时钟页，托着头陪冷风看时间，脑袋跟着秒针轻轻晃";
+            return "你在时钟页，双手托腮陪冷风看时间，旁边表盘摆锤一下一下摆";
         case WEATHER:
             return "你在天气页，按今天的天气换了样子（晴天星光、雨天撑伞、雪天看雪），陪冷风看天气";
         case METRONOME:
@@ -10537,7 +10537,7 @@ std::string AppsScreenDesc() {
         case MEMORY:
             return "你在记忆翻牌页，伸手翻牌陪冷风玩记忆游戏";
         case SNAKE:
-            return "你在贪吃蛇页，陪冷风玩贪吃蛇，看着小蛇吃东西长大";
+            return "你在贪吃蛇页，把屏幕让给棋盘，陪冷风玩贪吃蛇，看着小蛇吃东西长大";
         case MOKUGYO: {
             char buf[128];
             snprintf(buf, sizeof(buf),
@@ -10552,7 +10552,7 @@ std::string AppsScreenDesc() {
         case COUNTER:
             return "你在计数器页，手按着计数按钮，冷风按一次你帮他记一个数";
         case SETTINGS_PAGE:
-            return "你在设置页，陪冷风调音量、喝水提醒、闹钟这些设置";
+            return "你在设置页，把屏幕让给设置列表，陪冷风调音量、喝水提醒、闹钟这些设置";
         default:
             return "你在小应用里陪冷风";
     }
