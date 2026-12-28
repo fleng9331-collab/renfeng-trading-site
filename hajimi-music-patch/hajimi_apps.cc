@@ -1,6 +1,10 @@
 // hajimi_apps.cc
-// v31 sharpest per-app pose animations (248px supersampled frames,
-// display, zoom capped at native sampling, damped rot/squash); v29 (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v34: anchored girl (NO whole-image bob/rot/squash float in any
+// small app), pose-blend transitions, per-scene frame buckets so
+// static poses are not redrawn, full-size dark hint text (no
+// transform-scaled clipped labels), wood-fish mallet knocks on
+// her head at the player's press speed. v33 base (248px poses,
+// v27 home frozen) / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
@@ -252,7 +256,7 @@ static void FormatZoneOffset(char* out, size_t size, int minutes) {
 std::atomic<bool> started{false};
 std::atomic<bool> active{false};
 std::atomic<bool> open_request{false};
-std::atomic<bool> primary_request{false};
+std::atomic<int> primary_request{0};  // v34: queued # presses
 std::atomic<bool> star_request{false};
 
 std::atomic<bool> held[2]{};
@@ -1513,7 +1517,14 @@ int64_t dice_started = -10000;
 int64_t dice_next = 0;
 
 int wood_count = 0;
-int64_t wood_hit = -1000;
+int64_t wood_hit = -10000;       // last # press (knock start)
+int64_t wood_prev_press = -10000;
+int wood_cycle_ms = 650;         // adaptive: follows press interval
+int wood_strike_ms = 130;        // press -> mallet contact
+float wood_start_angle = 1.0f;   // mallet angle at press (0 hit, 1 up)
+int64_t wood_sound_at[8]{};      // queued contact times for the pop
+int wood_sound_head = 0;
+int wood_sound_tail = 0;
 int64_t counter_changed = -1000;
 int64_t memory_match_at = -10000;
 
@@ -6570,40 +6581,8 @@ enum GirlScene {
     GS_COUNTER, GS_WATER_HOME, GS_DICE
 };
 
-static uint16_t kGirlCanvas[124 * 124];
+static uint16_t kGirlCanvas[124 * 124];  // blend output canvas
 static lv_image_dsc_t kGirlImage{};
-static bool kGirlBgMask[124 * 124];
-static bool kGirlBgReady = false;
-
-static bool GirlNearWhite(uint16_t v) {
-    return ((v >> 11) & 31) >= 29 &&
-           ((v >> 5) & 63) >= 58 &&
-           (v & 31) >= 29;
-}
-
-static void GirlBuildBgMask() {
-    if (kGirlBgReady) return;
-    kGirlBgReady = true;
-    static int queue[124 * 124];
-    int head = 0, tail = 0;
-    auto push = [&](int x, int y) {
-        if (x < 0 || y < 0 || x >= 124 || y >= 124) return;
-        int i = y * 124 + x;
-        if (kGirlBgMask[i]) return;
-        if (!GirlNearWhite(kHjOpen[i])) return;
-        kGirlBgMask[i] = true;
-        queue[tail++] = i;
-    };
-    for (int i = 0; i < 124; ++i) {
-        push(i, 0); push(i, 123); push(0, i); push(123, i);
-    }
-    while (head < tail) {
-        int i = queue[head++];
-        int x = i % 124, y = i / 124;
-        push(x + 1, y); push(x - 1, y);
-        push(x, y + 1); push(x, y - 1);
-    }
-}
 
 static uint16_t GirlRgb565(uint32_t rgb) {
     return static_cast<uint16_t>(
@@ -6612,57 +6591,9 @@ static uint16_t GirlRgb565(uint32_t rgb) {
         ((rgb >> 3) & 31));
 }
 
-// Render her at dest size (<=124) with head tilt (deg), vertical bob
-// (source px, +down), eyelid 0/1/2, on background colour bg.
-static void GirlRender(int size, float head_deg, float bob_src,
-                       int lid, uint32_t bg, float sway_phase) {
-    GirlBuildBgMask();
-    size = Clamp(size, 16, 124);
-    const uint16_t* source =
-        lid == 2 ? kHjShut : lid == 1 ? kHjHalf : kHjOpen;
-    const uint16_t bg565 = GirlRgb565(bg);
-    const float body_deg = head_deg * 0.15f;
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            float sx = (x + 0.5f) * (124.0f / size);
-            float sy = (y + 0.5f) * (124.0f / size) - bob_src;
-            float bx = sx, by = sy;
-            HjInverseRotate(bx, by, 62.0f, 108.0f, body_deg);
-            float hx = bx, hy = by;
-            HjInverseRotate(hx, hy, 62.0f, 90.0f, head_deg);
-            const float head_weight =
-                1.0f - HjSmooth(100.0f, 118.0f, by);
-            sx = bx + (hx - bx) * head_weight;
-            sy = by + (hy - by) * head_weight;
-            if (by > 52.0f) {
-                const float tip = HjSmooth(52.0f, 98.0f, by);
-                const float side = (bx - 62.0f) / 62.0f;
-                sx += cosf(sway_phase - 0.55f) * 1.4f * tip * side;
-            }
-            const int ix = Clamp(static_cast<int>(sx), 0, 123);
-            const int iy = Clamp(static_cast<int>(sy), 0, 123);
-            const int idx = iy * 124 + ix;
-            kGirlCanvas[y * size + x] =
-                kGirlBgMask[idx] ? bg565 : source[idx];
-        }
-    }
-    kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
-    kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
-    kGirlImage.header.w = size;
-    kGirlImage.header.h = size;
-    kGirlImage.header.stride = size * 2;
-    kGirlImage.data_size = size * size * 2;
-    kGirlImage.data =
-        reinterpret_cast<const uint8_t*>(kGirlCanvas);
-}
-
-
-// v31: render one 124x124 pose frame at dest size. Sharpness rules:
-// centre zoom capped so sampling never stretches past 1:1 (v30
-// stretched a 112px frame 1.10x), source is main-screen grade
-// rotation/squash damped to half (resampling is the blur source),
-// bob rounded to whole pixels so rows stay aligned. Catmull-Rom
-// cubic sampling, background from the packed flood-fill mask.
+// Pose frames: 248px supersampled, centre zoom capped so
+// sampling never stretches past 1:1, Catmull-Rom cubic sampling,
+// background from the packed flood-fill mask.
 static float PoseCubic(float t) {
     // Catmull-Rom kernel, t in [0,2)
     t = fabsf(t);
@@ -6769,55 +6700,57 @@ static bool PoseDecode(int pose, const uint16_t** out_src,
     return true;
 }
 
-// v33 render cache: LVGL calls the draw callback once per
-// horizontal strip (upstream draw buffer is width*20 px), so v32
-// re-ran the full 16-tap cubic resample ~6x per frame at 20fps
-// (~120 full renders/s) -- the visible top-to-bottom laggy
-// refresh. Cache the rendered canvas keyed by quantized
-// pose/size/rot/squash/bob/bg; strips and unchanged frames hit
-// the cache and only blit.
+// v34 anchored pose render. The girl's position and size NEVER
+// move: no bob, no rotation, no squash (v33 applied all three as
+// sine transforms on the whole picture, which read as her
+// floating/wobbling like a bubble). Motion comes from pose-frame
+// sequences blended in RAM (arms/head differ between frames, the
+// anchored head/body stay sharp) plus prop/effect animation and
+// one local warp: head_dip shifts only the head rows down 1-2px
+// (wood-fish knock reaction), fading out at the neck.
+// Rendered canvases are cached per pose/size/bg/dip, so a static
+// pose is resampled once and then only blitted.
 struct PoseRenderSlot {
     int pose = -1;
     int size = 0;
-    int rot_q = 0;
-    int squash_q = 0;
-    int bob_q = 0;
+    int dip_q = 0;
     uint32_t bg = 0;
     uint16_t* buf = nullptr;
 };
-static PoseRenderSlot kPoseRenderCache[2];
+static PoseRenderSlot kPoseRenderCache[4];
 static int kPoseRenderNext = 0;
 
-static void PoseRender(int pose, int size, float rot_deg,
-                       float scale_y, float bob_px, uint32_t bg) {
+static void SetGirlImage(uint16_t* buf, int size) {
+    kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+    kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
+    kGirlImage.header.w = size;
+    kGirlImage.header.h = size;
+    kGirlImage.header.stride = size * 2;
+    kGirlImage.data_size = size * size * 2;
+    kGirlImage.data = reinterpret_cast<const uint8_t*>(buf);
+}
+
+static uint16_t* EnsurePoseCanvas(int pose, int size, uint32_t bg,
+                                  int dip_q,
+                                  const uint16_t* protect = nullptr) {
     size = Clamp(size, 16, 124);
-    rot_deg *= 0.45f;
-    scale_y = 1.0f + (scale_y - 1.0f) * 0.4f;
-    bob_px = floorf(bob_px + 0.5f);
-    // Quantize motion so slow sway reuses cached renders.
-    const int rot_q = static_cast<int>(floorf(rot_deg * 2.0f + 0.5f));
-    const int squash_q =
-        static_cast<int>(floorf(scale_y * 200.0f + 0.5f));
-    const int bob_q = static_cast<int>(bob_px);
-    rot_deg = rot_q * 0.5f;
-    scale_y = squash_q / 200.0f;
+    dip_q = Clamp(dip_q, 0, 2);
     for (auto& slot : kPoseRenderCache) {
         if (slot.buf && slot.pose == pose && slot.size == size &&
-            slot.rot_q == rot_q && slot.squash_q == squash_q &&
-            slot.bob_q == bob_q && slot.bg == bg) {
-            kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
-            kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
-            kGirlImage.header.w = size;
-            kGirlImage.header.h = size;
-            kGirlImage.header.stride = size * 2;
-            kGirlImage.data_size = size * size * 2;
-            kGirlImage.data =
-                reinterpret_cast<const uint8_t*>(slot.buf);
-            return;
-        }
+            slot.dip_q == dip_q && slot.bg == bg)
+            return slot.buf;
     }
-    PoseRenderSlot& slot = kPoseRenderCache[kPoseRenderNext];
-    kPoseRenderNext ^= 1;
+    PoseRenderSlot* chosen = nullptr;
+    for (int i = 0; i < 4; ++i) {
+        PoseRenderSlot& cand =
+            kPoseRenderCache[(kPoseRenderNext + i) % 4];
+        if (cand.buf && cand.buf == protect) continue;
+        chosen = &cand;
+        kPoseRenderNext = (kPoseRenderNext + i + 1) % 4;
+        break;
+    }
+    if (!chosen) chosen = &kPoseRenderCache[0];
+    PoseRenderSlot& slot = *chosen;
     if (!slot.buf) {
         slot.buf = static_cast<uint16_t*>(heap_caps_malloc(
             124 * 124 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -6829,42 +6762,36 @@ static void PoseRender(int pose, int size, float rot_deg,
     const int S = kPoseSize;
     const uint16_t* src = nullptr;
     const uint8_t* mask = nullptr;
+    const uint16_t bg565 = GirlRgb565(bg);
     if (!PoseDecode(pose, &src, &mask)) {
-        // allocation failure: blank canvas, never crash the app
-        const uint16_t bg565 = GirlRgb565(bg);
         for (int i = 0; i < size * size; ++i) canvas[i] = bg565;
         slot.pose = -1;
-        kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
-        kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
-        kGirlImage.header.w = size;
-        kGirlImage.header.h = size;
-        kGirlImage.header.stride = size * 2;
-        kGirlImage.data_size = size * size * 2;
-        kGirlImage.data =
-            reinterpret_cast<const uint8_t*>(canvas);
-        return;
+        return canvas;
     }
-    const uint16_t bg565 = GirlRgb565(bg);
-    const float rad = rot_deg * 3.14159265f / 180.0f;
-    const float cs = cosf(rad), sn = sinf(rad);
     const float cx = size / 2.0f, cy = size * 0.82f;
     const float bgr = (bg565 >> 11) & 31;
     const float bgg = (bg565 >> 5) & 63;
     const float bgb = bg565 & 31;
-    // v33: hoist zoom/step out of the pixel loop (v32 divided
-    // twice per pixel) and step sx/sy incrementally.
     const float zoom = fminf(1.10f, S / static_cast<float>(size));
     const float step = (S / static_cast<float>(size)) / zoom;
     for (int y = 0; y < size; ++y) {
-        float dx = 0.5f - cx;
-        float dy = (y + 0.5f - bob_px - cy) / scale_y;
-        float rx = dx * cs + dy * sn + cx;
-        float ry = -dx * sn + dy * cs + cy;
-        float sx = S * 0.5f + (rx - cx) * step;
-        float sy = S * 0.53f + (ry - cy) * step;
-        const float dsx = cs * step;
-        const float dsy = -sn * step;
-        for (int x = 0; x < size; ++x, sx += dsx, sy += dsy) {
+        // Local head dip only: rows above the neck sample higher
+        // in the source (head moves down), waist/arms untouched.
+        float dip = 0.0f;
+        if (dip_q > 0) {
+            const float neck0 = size * 0.55f;
+            const float neck1 = size * 0.72f;
+            float fall = 1.0f;
+            if (y > neck0) {
+                float t = (y - neck0) / (neck1 - neck0);
+                t = t > 1.0f ? 1.0f : t;
+                fall = 1.0f - t * t * (3.0f - 2.0f * t);
+            }
+            dip = dip_q * step * fall;
+        }
+        float sx = S * 0.5f + (0.5f - cx) * step;
+        const float sy = S * 0.53f + (y + 0.5f - cy) * step - dip;
+        for (int x = 0; x < size; ++x, sx += step) {
             if (sx < -2 || sy < -2 || sx > S + 1 || sy > S + 1) {
                 canvas[y * size + x] = bg565;
                 continue;
@@ -6907,19 +6834,82 @@ static void PoseRender(int pose, int size, float rot_deg,
     if (slot.buf) {
         slot.pose = pose;
         slot.size = size;
-        slot.rot_q = rot_q;
-        slot.squash_q = squash_q;
-        slot.bob_q = bob_q;
+        slot.dip_q = dip_q;
         slot.bg = bg;
     }
-    kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
-    kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
-    kGirlImage.header.w = size;
-    kGirlImage.header.h = size;
-    kGirlImage.header.stride = size * 2;
-    kGirlImage.data_size = size * size * 2;
-    kGirlImage.data =
-        reinterpret_cast<const uint8_t*>(canvas);
+    return canvas;
+}
+
+// Blend two anchored pose canvases in RAM (alpha_q 0..12 toward
+// pose_b). Identical regions (head/body) stay pixel-sharp; only
+// the moving arms/props cross-fade, over ~0.5s in 50ms steps, so
+// a pose change reads as her moving, not a screen refresh/tear.
+static void PoseRenderBlend(int pose_a, int pose_b, int alpha_q,
+                            int size, uint32_t bg, int dip_q = 0) {
+    size = Clamp(size, 16, 124);
+    alpha_q = Clamp(alpha_q, 0, 12);
+    if (alpha_q <= 0 || pose_a == pose_b) {
+        SetGirlImage(EnsurePoseCanvas(pose_a, size, bg, dip_q),
+                     size);
+        return;
+    }
+    if (alpha_q >= 12) {
+        SetGirlImage(EnsurePoseCanvas(pose_b, size, bg, dip_q),
+                     size);
+        return;
+    }
+    static int cache_a = -1, cache_b = -1, cache_alpha = -1;
+    static int cache_size = 0, cache_dip = -1;
+    static uint32_t cache_bg = 0;
+    if (cache_a == pose_a && cache_b == pose_b &&
+        cache_alpha == alpha_q && cache_size == size &&
+        cache_dip == dip_q && cache_bg == bg) {
+        SetGirlImage(kGirlCanvas, size);
+        return;
+    }
+    const uint16_t* a = EnsurePoseCanvas(pose_a, size, bg, dip_q);
+    const uint16_t* b =
+        EnsurePoseCanvas(pose_b, size, bg, dip_q, a);
+    // Row-weighted blend: the head turns over a shorter window
+    // (alpha 4..8) so faces do not ghost into each other, while
+    // arms/props below cross-fade over the full transition.
+    const int alpha_head = Clamp((alpha_q - 4) * 3, 0, 12);
+    for (int y = 0; y < size; ++y) {
+        int aq;
+        const int neck0 = size * 52 / 100;
+        const int neck1 = size * 72 / 100;
+        if (y < neck0) {
+            aq = alpha_head;
+        } else if (y > neck1) {
+            aq = alpha_q;
+        } else {
+            aq = alpha_head + (alpha_q - alpha_head) *
+                 (y - neck0) / (neck1 - neck0);
+        }
+        const int ia = 12 - aq;
+        for (int x = 0; x < size; ++x) {
+            const int i = y * size + x;
+            const uint16_t va = a[i], vb = b[i];
+            if (va == vb || aq == 0) {
+                kGirlCanvas[i] = va;
+                continue;
+            }
+            if (aq == 12) {
+                kGirlCanvas[i] = vb;
+                continue;
+            }
+            const int r = (((va >> 11) & 31) * ia +
+                           ((vb >> 11) & 31) * aq + 6) / 12;
+            const int g = (((va >> 5) & 63) * ia +
+                           ((vb >> 5) & 63) * aq + 6) / 12;
+            const int bl = ((va & 31) * ia + (vb & 31) * aq + 6) / 12;
+            kGirlCanvas[i] = static_cast<uint16_t>(
+                (r << 11) | (g << 5) | bl);
+        }
+    }
+    cache_a = pose_a; cache_b = pose_b; cache_alpha = alpha_q;
+    cache_size = size; cache_dip = dip_q; cache_bg = bg;
+    SetGirlImage(kGirlCanvas, size);
 }
 
 static float GirlEase(float t) {
@@ -6975,16 +6965,143 @@ static void GirlCup(const Pen& p, int cx, int cy, float tilt01,
     p.Line(x + 5, y + 5, x + 5, y + 13, 0xDFF3FD, 3);
 }
 
+
+// v34 wood-fish: the mallet knocks on HER HEAD. One press = one
+// full knock cycle whose length follows the player's press
+// interval (clamped 200..900ms): tap slowly, she is knocked
+// slowly; tap fast, continuous fast knocks. The cycle is
+// retriggerable from whatever angle the mallet is at, so fast
+// tapping never freezes on one frame. Count increments on the
+// press; the pop sound is queued for the contact moment.
+static float WoodMalletAngle(int64_t now) {
+    const int64_t age = now - wood_hit;
+    if (age < 0 || age >= wood_cycle_ms) return 1.0f;  // raised
+    if (age < wood_strike_ms) {
+        const float u = static_cast<float>(age) / wood_strike_ms;
+        return wood_start_angle * (1.0f - u * u);  // strike down
+    }
+    const float u = static_cast<float>(age - wood_strike_ms) /
+                    static_cast<float>(wood_cycle_ms - wood_strike_ms);
+    return GirlEase(u);  // rebound back up
+}
+
+static void WoodPress(int64_t now) {
+    const int64_t interval = now - wood_prev_press;
+    wood_prev_press = now;
+    if (interval > 0 && interval < 3000)
+        wood_cycle_ms = Clamp(static_cast<int>(interval), 200, 900);
+    else
+        wood_cycle_ms = 650;
+    wood_strike_ms = Clamp(wood_cycle_ms * 30 / 100, 60, 140);
+    wood_start_angle = WoodMalletAngle(now);
+    wood_hit = now;
+    if (wood_count < 999999) ++wood_count;
+    const int next = (wood_sound_tail + 1) % 8;
+    if (next != wood_sound_head) {
+        wood_sound_at[wood_sound_tail] = now + wood_strike_ms;
+        wood_sound_tail = next;
+    }
+}
+
+// v34 frame bucket: the art object is only invalidated when its
+// visual state actually changes. Static poses redraw at most
+// 1-2x/s (sparkle/Zzz), pose transitions and the wood knock at
+// 20fps, falling rain/sand at 10fps. v33 invalidated the whole
+// 128x118 art every 100ms and re-ran the cubic resample because
+// rot/bob changed every frame -- the visible strip-by-strip
+// refresh. Time digits are separate objects and only redraw
+// when the digit itself changes.
+static int GirlFrameBucket(int scene, int param, int64_t now) {
+    int div = 250;
+    switch (scene) {
+    case GS_TOMATO: {
+        const bool finished = (param / 1000) % 10 == 1;
+        const bool rest = (param / 2000) % 2 == 1;
+        const bool running = (param / 4000) % 2 == 1;
+        if (running && !rest && !finished) {
+            const float cycle =
+                static_cast<float>(now % 5400) / 1000.0f;
+            const bool moving =
+                (cycle >= 2.3f && cycle < 2.85f) ||
+                (cycle >= 4.3f && cycle < 4.85f);
+            div = moving ? 50 : 250;
+        } else {
+            div = finished ? 250 : rest ? 500 : 1000;
+        }
+        break;
+    }
+    case GS_COUNTDOWN: {
+        const bool finished = (param / 1000) % 10 == 1;
+        const bool running = (param / 4000) % 2 == 1;
+        div = finished ? 250 : running ? 100 : 500;
+        break;
+    }
+    case GS_CLOCK:
+        div = 200;  // smooth second hand / pendulum prop
+        break;
+    case GS_WEATHER: {
+        const int code = param - 2;
+        const bool wet = param > 1 && code >= 51;
+        div = param <= 1 ? 100 : wet ? 100 : 500;
+        break;
+    }
+    case GS_WATER:
+    case GS_WATER_HOME: {
+        const bool on = scene == GS_WATER_HOME || param > 0;
+        if (!on) { div = 1000; break; }
+        float cycle;
+        if (scene == GS_WATER_HOME) {
+            const float since =
+                static_cast<float>(now - notice_since) / 1000.0f;
+            cycle = since < 6.0f
+                ? since
+                : 1.0f + fmodf(since - 1.0f, 5.0f);
+        } else {
+            cycle = static_cast<float>(now % 5000) / 1000.0f;
+        }
+        const bool moving = (cycle >= 1.1f && cycle < 1.7f) ||
+                            (cycle >= 3.4f && cycle < 4.0f);
+        const bool drinking = cycle >= 1.7f && cycle < 3.4f;
+        div = moving ? 50 : drinking ? 100 : 250;
+        break;
+    }
+    case GS_STOPWATCH:
+        div = param >= 100000 ? 100 : 1000;
+        break;
+    case GS_MEMORY:
+        div = (now - memory_match_at < 1300) ? 100 : 500;
+        break;
+    case GS_WOOD:
+        div = (now - wood_hit < wood_cycle_ms + 700) ? 50 : 1000;
+        break;
+    case GS_ALARM:
+        div = ((param / 2000) % 2 == 1) ? 100 : 1000;
+        break;
+    case GS_CALENDAR:
+        div = (now - calendar_changed_at < 800) ? 100 : 1000;
+        break;
+    case GS_COUNTER:
+        div = (now - counter_changed < 800) ? 100 : 1000;
+        break;
+    case GS_DICE: {
+        const int state = param % 10;
+        div = state == 1 ? 50 : state == 2 ? 250 : 500;
+        break;
+    }
+    default:
+        break;
+    }
+    return static_cast<int>((now / div) % 100000);
+}
+
 static void DrawGirlScene(const Pen& p, int w, int h,
                           int scene, int param) {
-    // v33: quantize scene time to a 100ms grid. LVGL redraws the
-    // art object in horizontal strips (draw buffer is width*20),
-    // calling this once per strip; identical quantized time makes
-    // every strip compute the same pose and hit the render cache
-    // below instead of re-running the cubic resample per strip.
-    const int64_t now = (esp_timer_get_time() / 100000) * 100;
+    // Quantize scene time to a 50ms grid: LVGL redraws the art
+    // object in horizontal strips, calling this once per strip;
+    // identical quantized time makes every strip compute the same
+    // pose/blend and hit the caches instead of re-rendering.
+    const int64_t now = (esp_timer_get_time() / 50000) * 50;
     const float sec = static_cast<float>(now % 120000) / 1000.0f;
-    const float sway = sec * 6.2831853f / 4.4f;
     Pen px{p.layer, p.ox, p.oy, 64};  // exact-pixel pen
 
     const bool home = scene == GS_WATER_HOME;
@@ -7021,34 +7138,36 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     const int prop_x = w - prop - 4;
     const int prop_y = strip ? 4 : (h > 100 ? 6 : (h - prop) / 2);
 
-    // v29 pose selection: every app has her own hand/body action.
-    // Pose swaps happen at the bottom of a brief squash dip so the
-    // change reads as movement, never a jump cut or crossfade.
-    int pose = POSE_CHEEK;
-    float rot = sinf(sway) * 1.2f;
-    float bob = sinf(sec * 6.2831853f / 3.6f) * 1.0f;
-    float squash = 1.0f;
+    // v34 pose selection: she is ANCHORED. No whole-image bob /
+    // rotation / squash anywhere below. Actions are pose-frame
+    // sequences (her arms/head actually move between frames,
+    // blended in RAM), local head dip (wood knock), and prop /
+    // effect animation drawn around her.
+    int pose_a = POSE_CHEEK;
+    int pose_b = POSE_CHEEK;
+    float blend = 0.0f;      // 0 = pose_a, 1 = pose_b
+    int head_dip = 0;        // wood knock local reaction 0..2
     float cup_lift = 0.0f;   // water: 0 hold cup, 1 drinking
-    float hit01 = 0.0f;
 
+    // a -> b over [t_up, t_up+dur], hold b, b -> a over
+    // [t_down, t_down+dur]; sets pose_a/pose_b/blend.
     auto two_pose = [&](int a, int b, float cycle, float t_up,
-                        float t_down) {
-        // a -> b over [t_up, t_up+0.7], hold b, b -> a over
-        // [t_down, t_down+0.7]; returns blend 0..1 toward b and
-        // sets pose/squash/bob for the swap dip.
-        float blend;
+                        float t_down, float dur = 0.55f) {
+        pose_a = a;
+        pose_b = b;
         if (cycle < t_up) blend = 0.0f;
-        else if (cycle < t_up + 0.7f)
-            blend = GirlEase((cycle - t_up) / 0.7f);
+        else if (cycle < t_up + dur)
+            blend = GirlEase((cycle - t_up) / dur);
         else if (cycle < t_down) blend = 1.0f;
-        else if (cycle < t_down + 0.7f)
-            blend = 1.0f - GirlEase((cycle - t_down) / 0.7f);
+        else if (cycle < t_down + dur)
+            blend = 1.0f - GirlEase((cycle - t_down) / dur);
         else blend = 0.0f;
-        pose = blend < 0.5f ? a : b;
-        const float dip = sinf(blend * 3.14159265f);
-        squash = 1.0f - dip * 0.035f;  // v30 gentler
-        bob += dip * 1.2f;
         return blend;
+    };
+    auto one_pose = [&](int a) {
+        pose_a = a;
+        pose_b = a;
+        blend = 0.0f;
     };
 
     if (scene == GS_WATER || home) {
@@ -7058,181 +7177,133 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             if (home) {
                 const float since =
                     static_cast<float>(now - notice_since) / 1000.0f;
-                // Ease in from the home picture: hold-cup pose
-                // first, then she lifts the cup and drinks.
-                girl_size = 116;
                 cycle = since < 6.0f
                     ? since
-                    : 1.0f + fmodf(since - 1.0f, 5.2f);
+                    : 1.0f + fmodf(since - 1.0f, 5.0f);
             } else {
-                cycle = fmodf(sec, 5.2f);
+                cycle = fmodf(sec, 5.0f);
             }
+            // hold cup -> lift to mouth and drink -> lower it
             cup_lift = two_pose(POSE_HOLDCUP, POSE_DRINK,
-                                cycle, 0.9f, 3.6f);
-            rot += cup_lift * -2.0f;  // head tips back to drink
+                                cycle, 1.1f, 3.4f);
         } else {
-            pose = POSE_SLEEPY;
-            rot += 1.0f;
+            one_pose(POSE_SLEEPY);
         }
     } else if (scene == GS_WOOD) {
-        const int64_t age = now - wood_hit;
-        if (age >= 0 && age < 160) {
-            pose = POSE_WOOD_HIT;
-            hit01 = GirlEase(static_cast<float>(age) / 160.0f);
-            bob += hit01 * 1.5f;
-            squash = 1.0f - hit01 * 0.02f;
-        } else if (age >= 160 && age < 700) {
-            // mallet rises back up, swap at the dip
-            const float t =
-                GirlEase(static_cast<float>(age - 160) / 540.0f);
-            pose = t < 0.5f ? POSE_WOOD_HIT : POSE_WOOD_RAISE;
-            squash = 1.0f - sinf(t * 3.14159265f) * 0.03f;
-            hit01 = 1.0f - t;
-        } else {
-            pose = POSE_WOOD_RAISE;
-            bob += sinf(sec * 6.2831853f / 2.8f) * 0.8f;
-        }
+        // Cheek pose, anchored; the drawn mallet knocks on her
+        // head (effect layer below) and her head dips locally
+        // for ~160ms after contact.
+        one_pose(POSE_CHEEK);
+        const int64_t since_contact =
+            now - (wood_hit + wood_strike_ms);
+        if (since_contact >= 0 && since_contact < 70)
+            head_dip = 2;
+        else if (since_contact >= 70 && since_contact < 170)
+            head_dip = 1;
     } else if (scene == GS_MEMORY) {
         const bool mismatch = (param / 100) % 10 == 1;
         const int64_t age = now - memory_match_at;
         if (mismatch) {
-            pose = POSE_CLOUDY;
-            rot += sinf(sec * 6.2831853f / 0.9f) * 3.0f;
-        } else if (age >= 0 && age < 900) {
-            pose = POSE_CARDS_MATCH;
-            bob -= sinf(static_cast<float>(age) / 900.0f *
-                        3.14159265f) * 3.0f;
+            one_pose(POSE_CLOUDY);
+        } else if (age >= 0 && age < 1300) {
+            // flip -> matched celebration -> back to flipping
+            if (age < 300) {
+                pose_a = POSE_CARD_FLIP;
+                pose_b = POSE_CARDS_MATCH;
+                blend = GirlEase(static_cast<float>(age) / 300.0f);
+            } else if (age < 1000) {
+                one_pose(POSE_CARDS_MATCH);
+            } else {
+                pose_a = POSE_CARDS_MATCH;
+                pose_b = POSE_CARD_FLIP;
+                blend = GirlEase(
+                    static_cast<float>(age - 1000) / 300.0f);
+            }
         } else {
-            pose = POSE_CARD_FLIP;
-            rot += sinf(sec * 6.2831853f / 3.2f) * 1.6f;
+            one_pose(POSE_CARD_FLIP);
         }
     } else if (scene == GS_TOMATO) {
         const bool finished = (param / 1000) % 10 == 1;
         const bool rest = (param / 2000) % 2 == 1;
         const bool running = (param / 4000) % 2 == 1;
         if (finished) {
-            pose = POSE_CHEER;
-            bob -= fabsf(sinf(sec * 6.2831853f / 1.6f)) * 2.6f;
+            one_pose(POSE_CHEER);
         } else if (rest) {
-            pose = POSE_CHEEK;
+            one_pose(POSE_CHEEK);
         } else if (running) {
             // focus, then raise her wrist and check the watch,
-            // lower it, repeat -- 6s cycle
+            // lower it, repeat -- 5.4s cycle, 0.5s arm movement
             two_pose(POSE_FOCUS, POSE_WATCH,
-                     fmodf(sec, 6.0f), 2.6f, 5.0f);
+                     fmodf(sec, 5.4f), 2.3f, 4.3f, 0.5f);
         } else {
-            pose = POSE_FOCUS;
+            one_pose(POSE_FOCUS);
         }
     } else if (scene == GS_COUNTDOWN) {
         const bool finished = (param / 1000) % 10 == 1;
-        const bool running = (param / 4000) % 2 == 1;
-        if (finished) {
-            pose = POSE_CHEER;
-            bob -= fabsf(sinf(sec * 6.2831853f / 1.6f)) * 2.6f;
-        } else {
-            pose = POSE_HOURGLASS;
-            // she tilts the hourglass back and forth slowly
-            rot += sinf(sec * 6.2831853f / 4.8f) *
-                   (running ? 4.0f : 1.5f);
-        }
+        if (finished) one_pose(POSE_CHEER);
+        else one_pose(POSE_HOURGLASS);  // sand falls in effect layer
     } else if (scene == GS_STOPWATCH) {
-        const bool running = param >= 100000;
-        pose = POSE_STOPWATCH;
-        if (running) {
-            rot += sinf(sec * 6.2831853f) * 1.8f;
-            // thumb-press dip once a second
-            const float frac = fmodf(sec, 1.0f);
-            if (frac < 0.18f)
-                squash = 1.0f -
-                    sinf(frac / 0.18f * 3.14159265f) * 0.025f;
-        }
+        one_pose(POSE_STOPWATCH);  // ring + flag move, she does not
     } else if (scene == GS_ALARM) {
         const bool on = (param / 2000) % 2 == 1;
-        if (on) {
-            pose = POSE_ALARM;
-            rot += sinf(sec * 6.2831853f / 0.55f) * 1.6f;
-            bob += fabsf(sinf(sec * 6.2831853f / 0.55f)) * 1.2f;
-        } else {
-            pose = POSE_SLEEPY;
-        }
+        one_pose(on ? POSE_ALARM : POSE_SLEEPY);
     } else if (scene == GS_WEATHER) {
         const int code = param - 2;
         if (param <= 1) {
-            pose = POSE_CLOUDY;
+            one_pose(POSE_CLOUDY);
         } else if (code == 0) {
-            pose = POSE_CHEER;  // sunny: happy
-            bob -= fabsf(sinf(sec * 6.2831853f / 2.2f)) * 1.8f;
+            one_pose(POSE_CHEER);   // sunny
         } else if (code == 1 || code == 2 || code == 3 ||
                    code == 45 || code == 48) {
-            pose = POSE_CLOUDY;  // overcast / fog: gloomy
-            rot += 1.2f;
+            one_pose(POSE_CLOUDY);  // overcast / fog
         } else if ((code >= 71 && code <= 77) ||
                    code == 85 || code == 86) {
-            pose = POSE_SNOW;
-            rot += sinf(sec * 6.2831853f / 0.7f) * 1.0f;  // shiver
+            one_pose(POSE_SNOW);    // flakes fall in effect layer
         } else {
-            pose = POSE_RAIN;  // rain / thunderstorm: umbrella
-            rot += 1.6f;
+            one_pose(POSE_RAIN);    // umbrella, drops fall
         }
     } else if (scene == GS_CLOCK) {
-        pose = POSE_CHEEK;
-        // head resting on her hand, swaying with the seconds
-        rot += sinf(sec * 3.14159265f) * 3.4f;
-        bob += fabsf(sinf(sec * 3.14159265f)) * 0.8f;
+        one_pose(POSE_CHEEK);  // dial hands + pendulum move
     } else if (scene == GS_CALENDAR) {
-        pose = POSE_CALENDAR;
-        const int64_t age = now - calendar_changed_at;
-        if (age >= 0 && age < 700) {
-            const float t =
-                GirlEase(static_cast<float>(age) / 700.0f);
-            squash = 1.0f - sinf(t * 3.14159265f) * 0.04f;
-            rot += sinf(t * 3.14159265f) * 3.0f;
-        }
+        one_pose(POSE_CALENDAR);
     } else if (scene == GS_COUNTER) {
-        pose = POSE_COUNTER;
-        const int64_t age = now - counter_changed;
-        if (age >= 0 && age < 420) {
-            // finger presses the counter button
-            squash = 1.0f -
-                sinf(static_cast<float>(age) / 420.0f *
-                     3.14159265f) * 0.035f;
-            bob += sinf(static_cast<float>(age) / 420.0f *
-                        3.14159265f) * 1.4f;
-        }
+        one_pose(POSE_COUNTER);  // +1 pop in effect layer
     } else if (scene == GS_DICE) {
         const int mode = param / 100000;
         const bool rolling = (param % 10) == 1;
         const bool has_result = (param % 10) == 2;
         const int64_t age = now - dice_started;
         if (mode == 1) {  // fortune sticks
-            if (rolling) {
-                pose = POSE_FORTUNE_SHAKE;
-                rot += sinf(sec * 6.2831853f / 0.45f) * 3.2f;
+            if (has_result && age >= 1500 && age < 1900) {
+                pose_a = POSE_FORTUNE_SHAKE;
+                pose_b = POSE_FORTUNE_UP;
+                blend = GirlEase(
+                    static_cast<float>(age - 1500) / 400.0f);
             } else if (has_result) {
-                pose = POSE_FORTUNE_UP;
-                bob -= fabsf(sinf(sec * 6.2831853f / 1.8f)) * 1.6f;
+                one_pose(POSE_FORTUNE_UP);
             } else {
-                pose = POSE_FORTUNE_SHAKE;
-                rot += sinf(sec * 6.2831853f / 2.6f) * 1.6f;
+                one_pose(POSE_FORTUNE_SHAKE);  // tube shakes (prop)
             }
         } else {
             if (rolling && age < 420) {
-                pose = POSE_DICE_THROW;
-                rot += 2.5f;
-                bob += 1.0f;
+                one_pose(POSE_DICE_THROW);
+            } else if (rolling && age < 820) {
+                // arm lowers and points at the landed dice
+                pose_a = POSE_DICE_THROW;
+                pose_b = POSE_DICE_POINT;
+                blend = GirlEase(
+                    static_cast<float>(age - 420) / 400.0f);
             } else if (rolling || has_result) {
-                pose = POSE_DICE_POINT;
-                if (has_result)
-                    bob -= fabsf(sinf(sec * 6.2831853f / 1.8f)) *
-                           1.6f;
+                one_pose(POSE_DICE_POINT);
             } else {
-                pose = POSE_DICE_HOLD;
-                bob += sinf(sec * 6.2831853f / 2.4f) * 1.0f;
+                one_pose(POSE_DICE_HOLD);
             }
         }
     }
 
-    PoseRender(pose, girl_size, rot, squash, bob, bg);
+    PoseRenderBlend(pose_a, pose_b,
+                    static_cast<int>(blend * 12.0f + 0.5f),
+                    girl_size, bg, head_dip);
     {
         lv_area_t area{};
         area.x1 = p.ox + girl_x;
@@ -7275,7 +7346,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         } else {
             // v30: no progress ring. She holds the hourglass
             // herself (left of frame); sand grains fall inside it
-            // while running, her tilt/flip motion is in pose rot.
+            // while running, sand grains fall inside the glass.
             if (running && !finished) {
                 const int hx = girl_x + girl_size * 24 / 100;
                 const int hy = girl_y + girl_size * 58 / 100;
@@ -7443,37 +7514,62 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         break;
     }
     case GS_WOOD: {
-        // v30: she alone centre-screen knocking; sound-wave rings,
-        // notes, stars and a floating +1 all sync to the hit.
-        const int64_t age = now - wood_hit;
-        const int fx = girl_x + girl_size * 42 / 100;
-        const int fy = girl_y + girl_size * 82 / 100;
-        if (age >= 0 && age < 950) {
-            const float rip = static_cast<float>(age) / 950.0f;
+        // v34: a drawn mallet knocks ON HER HEAD. Angle follows
+        // WoodMalletAngle (press-speed adaptive, retriggerable);
+        // rings/+1/notes/stars sync to the contact moment, her
+        // head dips locally (pose layer), body stays anchored.
+        const int contact_x = girl_x + girl_size / 2 - 2;
+        const int contact_y = girl_y + girl_size * 36 / 100;
+        const int grip_x = girl_x + girl_size * 84 / 100;
+        const int grip_y = girl_y + girl_size * 54 / 100;
+        const float ang01 = WoodMalletAngle(now);
+        const int head_x = static_cast<int>(GirlLerp(
+            static_cast<float>(contact_x),
+            static_cast<float>(girl_x + girl_size * 72 / 100),
+            ang01));
+        const int head_y = static_cast<int>(GirlLerp(
+            static_cast<float>(contact_y - 6),
+            static_cast<float>(girl_y + girl_size * 14 / 100),
+            ang01) - sinf(ang01 * 3.14159265f) * 5.0f);
+        const int64_t age = now - (wood_hit + wood_strike_ms);
+        if (age >= 0 && age < 700) {
+            const float rip = static_cast<float>(age) / 700.0f;
             for (int ring = 0; ring < 2; ++ring) {
-                const float rr01 = rip - ring * 0.28f;
+                const float rr01 = rip - ring * 0.3f;
                 if (rr01 < 0.0f || rr01 > 1.0f) continue;
-                const int rr = 10 + static_cast<int>(rr01 * 44.0f);
+                const int rr = 8 + static_cast<int>(rr01 * 34.0f);
                 const uint32_t col = BlendColor(
                     GOLD, bg, static_cast<int>(rr01 * 215.0f));
-                for (int i = 0; i < 28; ++i) {
-                    const float ang = i * 6.2831853f / 28.0f;
-                    px.Circle(fx + static_cast<int>(cosf(ang) * rr),
-                              fy + static_cast<int>(sinf(ang) * rr * 0.62f),
+                for (int i = 0; i < 24; ++i) {
+                    const float a = i * 6.2831853f / 24.0f;
+                    px.Circle(contact_x +
+                                  static_cast<int>(cosf(a) * rr),
+                              contact_y +
+                                  static_cast<int>(sinf(a) * rr * 0.55f),
                               1, col);
                 }
             }
-            // floating +1 beside the fish
-            const int py_y = fy - 26 - static_cast<int>(rip * 22.0f);
+            if (age < 200) {
+                // star burst on the hair at contact
+                GirlSparkle(px, contact_x - 16, contact_y - 10, 4,
+                            GOLD);
+                GirlSparkle(px, contact_x + 15, contact_y - 13, 3,
+                            PINK);
+                GirlSparkle(px, contact_x + 2, contact_y - 20, 3,
+                            ORANGE);
+            }
+            // floating +1 beside her head
+            const int py_y = contact_y - 18 -
+                             static_cast<int>(rip * 20.0f);
             const uint32_t col = BlendColor(
                 ORANGE, bg, static_cast<int>(rip * 160.0f));
-            px.Line(fx + 30, py_y, fx + 40, py_y, col, 3);
-            px.Line(fx + 35, py_y - 5, fx + 35, py_y + 5, col, 3);
-            px.Line(fx + 46, py_y - 5, fx + 46, py_y + 5, col, 3);
+            px.Line(98, py_y, 108, py_y, col, 3);
+            px.Line(103, py_y - 5, 103, py_y + 5, col, 3);
+            px.Line(114, py_y - 5, 114, py_y + 5, col, 3);
             // music notes drifting up both sides
             for (int side = -1; side <= 1; side += 2) {
-                const int nx = 64 + side * 48;
-                const int ny = 58 - static_cast<int>(rip * 26.0f) +
+                const int nx = 64 + side * 50;
+                const int ny = 76 - static_cast<int>(rip * 24.0f) +
                                (side > 0 ? 8 : 0);
                 px.Circle(nx, ny, 3, side > 0 ? PINK : BLUE);
                 px.Line(nx + 3, ny, nx + 3, ny - 11,
@@ -7481,13 +7577,25 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                 px.Line(nx + 3, ny - 11, nx + 8, ny - 8,
                         side > 0 ? PINK : BLUE, 2);
             }
-            GirlSparkle(px, 16, 24 - static_cast<int>(rip * 8.0f),
-                        3, GOLD);
-            GirlSparkle(px, 112, 34 - static_cast<int>(rip * 8.0f),
-                        3, PINK);
         }
-        if (param > 0 && param % 10 == 0 && age >= 0 && age < 900)
-            GirlHeart(px, 108, 14, 5, PINK);
+        if (param > 0 && param % 10 == 0 && age >= 0 && age < 700)
+            GirlHeart(px, 14, 16, 5, PINK);
+        // mallet on top of everything: handle + wooden head
+        px.Line(grip_x, grip_y, head_x, head_y, BROWN, 5);
+        {
+            float dx = static_cast<float>(head_x - grip_x);
+            float dy = static_cast<float>(head_y - grip_y);
+            const float len = sqrtf(dx * dx + dy * dy);
+            if (len > 1.0f) { dx /= len; dy /= len; }
+            const int pxp = static_cast<int>(-dy * 9.0f);
+            const int pyp = static_cast<int>(dx * 9.0f);
+            px.Line(head_x - pxp, head_y - pyp,
+                    head_x + pxp, head_y + pyp, WOOD, 12);
+            px.Circle(head_x - pxp, head_y - pyp, 5, BROWN);
+            px.Circle(head_x + pxp, head_y + pyp, 5, BROWN);
+            px.Circle(head_x, head_y, 4, 0xEFC07A);
+        }
+        px.Circle(grip_x, grip_y, 4, BROWN);
         break;
     }
     case GS_ALARM: {
@@ -7555,7 +7663,12 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                 : rolling ? GirlEase(ClampF(
                       static_cast<float>(age) / 1300.0f, 0.0f, 1.0f))
                 : 0.0f;
-            const int tube_x = 92, tube_y = ground_y - 6;
+            // tube shakes in her hands while rolling (prop only)
+            const int shake = rolling
+                ? static_cast<int>(
+                      sinf(sec * 6.2831853f / 0.28f) * 2.0f)
+                : 0;
+            const int tube_x = 92 + shake, tube_y = ground_y - 6;
             px.RawRect(tube_x - 9, tube_y - 26, 18, 30, BROWN, 4);
             px.RawRect(tube_x - 9, tube_y - 26, 18, 6, RED, 3);
             if (rise > 0.05f) {
@@ -7593,8 +7706,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             ang = t * 720.0f;
         } else if (!has_result) {
             dx = 96.0f;
-            dy = ground_y - 2.0f +
-                 sinf(sec * 6.2831853f / 2.4f) * 1.5f;
+            dy = ground_y - 2.0f;  // rests on the ground, no float
         }
         const int cx = static_cast<int>(dx);
         const int cy = static_cast<int>(dy);
@@ -7889,20 +8001,19 @@ struct TextNode : Node {
         Put(nx, ny, nw, nh, s, c, 256, gap);
     }
 
-    // v33: guarantee the whole string fits nw px by scaling the
-    // label down when measured text is wider (letter-spacing
-    // shrink alone could not fit bottom hints like
-    // "#启停 ↑重置" into 62px; they overflowed off-screen).
+    // v34: full-size text only. v33 transform-scaled labels
+    // that were wider than their box: LVGL clips the label to
+    // the box first, then scales the clipped result, so the
+    // tail went missing and the shrunk strokes turned faint
+    // (stopwatch right hint). Now strings are sized to fit at
+    // native font size; only letter-spacing tightens slightly.
     void FitScale(int nx, int ny, int nw, int nh,
                   const char* s, uint32_t c = INK) {
         if (!s) s = "";
-        int measured = MeasureText(s);
-        int scale = 256;
-        if (measured > nw && measured > 0) {
-            scale = nw * 256 / measured;
-            if (scale < 140) scale = 140;
-        }
-        Put(nx, ny, nw, nh, s, c, scale, 0);
+        int gap = 0;
+        while (gap > -3 && MeasureText(s, gap) > nw)
+            --gap;
+        Put(nx, ny, nw, nh, s, c, 256, gap);
     }
 };
 
@@ -8427,7 +8538,7 @@ static void Header(int icon, const char* title) {
 
 static void Footer(const char* text) {
     ui.box[16].Put(0, 136, 128, 1, LINE);
-    ui.text[15].FitScale(2, 137, 124, 23, text, MUTED);
+    ui.text[15].FitScale(2, 137, 124, 23, text, INK);
 }
 
 static void Progress(int y, int percent, uint32_t color) {
@@ -8567,13 +8678,13 @@ static void RenderTimer(int64_t now, bool is_tomato) {
     if (is_tomato) {
         ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL,
                       GS_TOMATO, param,
-                      static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_TOMATO, param, now));
         // v33: two bottom rows, nothing shares a row / overflows.
         Number(text, 119, 2, RED);
         ui.text[15].FitScale(2, 139, 124, 20,
                              timer.finished ? "#下一轮"
                                             : "#启停 ↑重置",
-                             MUTED);
+                             INK);
     } else {
         // v30 countdown redesign: no top white header bar, no
         // hourglass icon, no progress ring/bar. She fills the
@@ -8581,14 +8692,14 @@ static void RenderTimer(int64_t now, bool is_tomato) {
         // and key hint remain on the bottom line.
         ui.art[1].Put(0, 0, 128, 136, GRAPH_GIRL,
                       GS_COUNTDOWN, param,
-                      static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_COUNTDOWN, param, now));
         Number(timer.finished ? "00:00" : text, 139, 2, BLUE,
-               -1, 30);
-        ui.text[15].FitScale(62, 138, 64, 20,
-                        timer.finished ? "已完成 #重置"
+               -1, 26);
+        ui.text[15].FitScale(54, 138, 72, 20,
+                        timer.finished ? "#重置"
                         : timer.running ? "#停止"
                                         : "↑↓ #启停",
-                        MUTED);
+                        INK);
     }
 }
 
@@ -8604,7 +8715,7 @@ static void RenderClock(int64_t now) {
 
     if (!clock_data.zoned_valid) {
         ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, -1,
-                      static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_CLOCK, -1, now));
         ui.text[1].Fit(0, 114, 128, 20, zone.name, INK);
         Number("--:--:--", 134, 2, MUTED);
         return;
@@ -8616,7 +8727,7 @@ static void RenderClock(int64_t now) {
         t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
 
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_CLOCK, seconds,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_CLOCK, seconds, now));
 
     char time_text[32];
     char date_text[64];
@@ -8631,10 +8742,13 @@ static void RenderClock(int64_t now) {
 
     Number(time_text, 113, 3, INK);
 
+    static const char* const weekday_short[7] = {
+        "周日", "周一", "周二", "周三", "周四", "周五", "周六"
+    };
     char date_line[80];
     snprintf(date_line, sizeof(date_line), "%s %s", date_text,
-             weekday_names[Clamp(t.tm_wday, 0, 6)]);
-    ui.text[1].Fit(0, 141, 128, 18, date_line, BLUE);
+             weekday_short[Clamp(t.tm_wday, 0, 6)]);
+    ui.text[1].FitScale(1, 141, 126, 18, date_line, INK);
 }
 
 // -----------------------------------------------------------------------------
@@ -8654,7 +8768,7 @@ static void RenderWeather(int64_t now) {
         : cache.temperature == -999 ? 0
         : cache.code + 2;
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_WEATHER, param,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_WEATHER, param, now));
 
     if (weather_loading) {
         ui.text[1].Put(0, 114, 128, 22, "获取中", BLUE);
@@ -8679,13 +8793,12 @@ static void RenderWeather(int64_t now) {
         char time_week[64];
 
         snprintf(time_week, sizeof(time_week),
-                 "%s时间 %02d:%02d %s",
-                 city.name, local.tm_hour, local.tm_min,
-                 weekday_names[Clamp(local.tm_wday, 0, 6)]);
+                 "%s %02d:%02d ↑↓城市",
+                 city.name, local.tm_hour, local.tm_min);
 
-        ui.text[3].Fit(1, 138, 126, 20, time_week, BLUE);
+        ui.text[3].FitScale(1, 138, 126, 20, time_week, INK);
     } else {
-        ui.text[3].Put(0, 138, 128, 20, "尚未校时 ↑↓城市", MUTED);
+        ui.text[3].FitScale(1, 138, 126, 20, "尚未校时 ↑↓城市", INK);
     }
 }
 
@@ -8793,7 +8906,7 @@ static void RenderDice(int64_t now) {
     const int param = dice_mode * 100000 +
                       (shown > 0 ? shown : 0) * 10 + state;
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_DICE, param,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_DICE, param, now));
 
     char text[24];
 
@@ -8803,7 +8916,7 @@ static void RenderDice(int64_t now) {
         snprintf(text, sizeof(text), "%d", shown);
 
     Number(text, 119, 2, dice_rolling ? ORANGE : BLUE);
-    ui.text[15].FitScale(2, 139, 124, 20, "↑↓切换 #抽取", MUTED);
+    ui.text[15].FitScale(2, 139, 124, 20, "↑↓切换 #抽取", INK);
 }
 
 // ----------------------------------------------------------------------------
@@ -8817,7 +8930,7 @@ static void RenderWater(int64_t now) {
                 (water_due - now + 59999) / 60000), 0, 999)
         : 0;
     ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WATER, param,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_WATER, param, now));
 
     char text[48];
 
@@ -8833,7 +8946,7 @@ static void RenderWater(int64_t now) {
     }
 
     ui.text[1].FitScale(2, 119, 124, 20, text, BLUE);
-    ui.text[15].FitScale(2, 139, 124, 20, "↓ #已喝", MUTED);
+    ui.text[15].FitScale(2, 139, 124, 20, "↓ #已喝 ↑延后", INK);
 }
 
 // -----------------------------------------------------------------------------
@@ -8847,9 +8960,8 @@ static void RenderStopwatch(int64_t now) {
     const int param =
         static_cast<int>((elapsed / 100) % 100000) +
         (stopwatch.running ? 100000 : 0);
-    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_STOPWATCH,
-                  param,
-                  static_cast<int>((now / 100) % 100000));
+    ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_STOPWATCH, param,
+                      GirlFrameBucket(GS_STOPWATCH, param, now));
 
     char time_text[32];
 
@@ -8857,23 +8969,27 @@ static void RenderStopwatch(int64_t now) {
 
     Number(time_text, 113, 3, stopwatch.running ? GREEN : INK);
 
-    char lap_text[48];
-
+    // v34: one full-width hint line at native font size, dark.
+    // v33 split it into two 62px boxes; the right box text was
+    // wider than the box, got clipped then transform-scaled,
+    // and showed up faint/missing on device.
+    char hint_text[64];
     if (stopwatch.lap_count > 0) {
         int seconds =
             static_cast<int>((stopwatch.lap / 1000) % 6000);
-
-        snprintf(lap_text, sizeof(lap_text),
-                 "圈%02d:%02d.%d",
+        snprintf(hint_text, sizeof(hint_text),
+                 "圈%02d:%02d.%d #启停",
                  seconds / 60,
                  seconds % 60,
                  static_cast<int>((stopwatch.lap / 100) % 10));
+    } else if (stopwatch.running) {
+        snprintf(hint_text, sizeof(hint_text),
+                 "#停 ↓记圈 ↑清零");
     } else {
-        snprintf(lap_text, sizeof(lap_text), "#启停");
+        snprintf(hint_text, sizeof(hint_text),
+                 "#开始 ↑清零 ↓记圈");
     }
-
-    ui.text[1].FitScale(1, 141, 62, 18, lap_text, MUTED);
-    ui.text[15].FitScale(65, 141, 62, 18, "↑清零 ↓记圈", MUTED);
+    ui.text[15].FitScale(1, 141, 126, 18, hint_text, INK);
 }
 
 // -----------------------------------------------------------------------------
@@ -8897,7 +9013,7 @@ static void RenderMemory(int64_t now) {
         (memory.hide_at ? 100 : 0) +
         (memory.first >= 0 ? 200 : 0);
     ui.art[1].Put(0, 0, 128, 56, GRAPH_GIRL, GS_MEMORY, param,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_MEMORY, param, now));
 
     for (int i = 0; i < 8; ++i) {
         int x = 3 + (i % 4) * 31;
@@ -9011,11 +9127,11 @@ static void RenderSnake() {
 
 static void RenderWood(int64_t now) {
 
-    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WOOD,
-                  wood_count % 10000,
-                  static_cast<int>((now / 100) % 100000));
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_WOOD, wood_count % 10000,
+                      GirlFrameBucket(GS_WOOD, wood_count % 10000, now));
 
-    int elapsed = static_cast<int>(now - wood_hit);
+    int elapsed =
+        static_cast<int>(now - (wood_hit + wood_strike_ms));
 
     char text[32];
 
@@ -9023,7 +9139,7 @@ static void RenderWood(int64_t now) {
 
     Number(text, 119, 2,
            elapsed >= 0 && elapsed < 250 ? ORANGE : BROWN);
-    ui.text[15].FitScale(2, 139, 124, 20, "功德 #敲击", MUTED);
+    ui.text[15].FitScale(2, 139, 124, 20, "功德 #敲 ↑清零", INK);
 }
 
 // -----------------------------------------------------------------------------
@@ -9035,7 +9151,7 @@ static void RenderAlarm(int64_t now) {
     const int param = pref.alarm_hour * 60 + pref.alarm_minute +
         (pref.alarm ? 2000 : 0);
     ui.art[1].Put(0, 0, 128, 112, GRAPH_GIRL, GS_ALARM, param,
-                  static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(GS_ALARM, param, now));
 
     char text[24];
 
@@ -9070,9 +9186,8 @@ static void RenderCalendar(int64_t now) {
         today = clock_data.value.tm_mday;
     }
 
-    ui.art[1].Put(0, 0, 128, 54, GRAPH_GIRL, GS_CALENDAR,
-                  month * 32 + today,
-                  static_cast<int>((now / 100) % 100000));
+    ui.art[1].Put(0, 0, 128, 54, GRAPH_GIRL, GS_CALENDAR, month * 32 + today,
+                      GirlFrameBucket(GS_CALENDAR, month * 32 + today, now));
 
     static const char* const week[] = {
         "日", "一", "二", "三", "四", "五", "六"
@@ -9094,9 +9209,8 @@ static void RenderCalendar(int64_t now) {
 
 static void RenderCounter(int64_t now) {
 
-    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_COUNTER,
-                  pref.counter % 10000,
-                  static_cast<int>((now / 100) % 100000));
+    ui.art[1].Put(0, 0, 128, 118, GRAPH_GIRL, GS_COUNTER, pref.counter % 10000,
+                      GirlFrameBucket(GS_COUNTER, pref.counter % 10000, now));
 
     int64_t elapsed = now - counter_changed;
 
@@ -9106,7 +9220,7 @@ static void RenderCounter(int64_t now) {
 
     Number(text, 119, 2,
            elapsed < 200 ? GREEN : BLUE);
-    ui.text[15].FitScale(2, 139, 124, 20, "↑↓加减", MUTED);
+    ui.text[15].FitScale(2, 139, 124, 20, "↑↓加减 #清零", INK);
 }
 
 // -----------------------------------------------------------------------------
@@ -9376,7 +9490,7 @@ static void RenderAbout() {
     ui.art[1].Icon(39, 29, 50, SETTINGS_PAGE);
 
     ui.text[1].Put(0, 81, 128, 24,
-                   "版本 v28", BLUE);
+                   "版本 v34", BLUE);
 
     ui.text[2].Put(0, 106, 128, 24,
                    "128x160", INK);
@@ -9538,7 +9652,7 @@ static void RenderNotice(int64_t now) {
     lv_obj_set_size(ui.popup, 128, 160);
     ui.popup_bg.Put(0, 0, 128, 160, WHITE);
     ui.popup_icon.Put(0, 0, 128, 126, GRAPH_GIRL, scene, param,
-                      static_cast<int>((now / 100) % 100000));
+                      GirlFrameBucket(scene, param, now));
     ui.popup_title.FitScale(2, 126, 124, 18, title, INK);
     ui.popup_info.FitScale(2, 144, 124, 16, help, BLUE);
     ui.popup_bg.Finish();
@@ -9577,7 +9691,7 @@ static bool SyncUI(int64_t now) {
 // -----------------------------------------------------------------------------
 
 static void ResetKeys() {
-    primary_request.store(false);
+    primary_request.store(0);
     star_request.store(false);
 
     for (int i = 0; i < 2; ++i) {
@@ -9878,11 +9992,7 @@ static void PrimaryAction(int64_t now) {
         break;
 
     case MOKUGYO:
-        if (wood_count < 999999)
-            ++wood_count;
-
-        wood_hit = now;
-        sound_request = true;
+        WoodPress(now);  // count + adaptive knock + queued pop
         break;
 
     case ALARM:
@@ -10036,8 +10146,10 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
         break;
 
     case MOKUGYO:
-        if (up && !repeating)
+        if (up && !repeating) {
             wood_count = 0;
+            wood_sound_head = wood_sound_tail;
+        }
         break;
 
     case ALARM:
@@ -10122,7 +10234,7 @@ static void MoveAction(bool up, bool repeating, int64_t now) {
 
 static void HandleInput(int64_t now) {
     if (notice != NOTICE_NONE) {
-        bool primary = primary_request.exchange(false);
+        bool primary = primary_request.exchange(0) > 0;
         bool star = star_request.exchange(false);
         bool up = pressed[0].exchange(false);
 
@@ -10170,9 +10282,13 @@ static void HandleInput(int64_t now) {
             repeat_at[i] = 0;
     }
 
-    if (primary_request.exchange(false)) {
+    // v34: drain every queued # press (rapid wood-fish taps each
+    // count and retrigger the knock; a bool coalesced them).
+    int primaries = primary_request.exchange(0);
+    if (primaries > 8) primaries = 8;
+    for (int i = 0; i < primaries; ++i)
         PrimaryAction(now);
-
+    if (primaries > 0) {
         for (int i = 0; i < 2; ++i)
             repeat_at[i] = 0;
     }
@@ -10213,6 +10329,14 @@ static void HandleExternal(int64_t now) {
     if (sound_request) {
         sound_request = false;
 
+        Application::GetInstance().PlaySound(
+            Lang::Sounds::OGG_POPUP);
+    }
+
+    // Wood-fish pops land on mallet contact, one per press.
+    while (wood_sound_head != wood_sound_tail &&
+           now >= wood_sound_at[wood_sound_head]) {
+        wood_sound_head = (wood_sound_head + 1) % 8;
         Application::GetInstance().PlaySound(
             Lang::Sounds::OGG_POPUP);
     }
@@ -10456,7 +10580,7 @@ void AppsPrimaryKey() {
     }
 
     if (active.load() || alarm_pending.load())
-        primary_request.store(true);
+        primary_request.fetch_add(1);
 }
 
 void AppsStarKey() {
