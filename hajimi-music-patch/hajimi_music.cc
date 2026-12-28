@@ -434,7 +434,7 @@ void AnimatorTask(void*) {
             return stable;
         }
     };
-    Debounced d_idle, d_listening, d_speaking, d_music, d_apps;
+    Debounced d_apps;  // v40: only apps keep the 400ms debounce
 
     // 0 waiting, 1 rest, 2 speaking, 3 apps/game, 4 listening, 5 music,
     // 6 self-chosen override
@@ -507,15 +507,16 @@ void AnimatorTask(void*) {
         }
 
         const auto state = Application::GetInstance().GetDeviceState();
-        const bool idle = d_idle.Update(
-            state == kDeviceStateIdle || state == kDeviceStateStarting, now);
-        const bool listening =
-            d_listening.Update(state == kDeviceStateListening, now);
-        const bool speaking = d_speaking.Update(
-            state == kDeviceStateSpeaking || state == kDeviceStateNotifying,
-            now);
-        const bool music = d_music.Update(g_playing.load(), now);
-        const bool raw_apps = IsGameActive() || IsAppsActive();
+        // v40: listening/speaking/idle/music show immediately (the
+        // v39 400ms debounce made 聆听/说话 look unresponsive);
+        // only the apps screen keeps the debounce.
+        const bool idle =
+            state == kDeviceStateIdle || state == kDeviceStateStarting;
+        const bool listening = state == kDeviceStateListening;
+        const bool speaking =
+            state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+        const bool music = g_playing.load();
+        const bool raw_apps = IsGameActive() || IsAppsVisible();
         const bool apps = d_apps.Update(raw_apps, now);
         // While an app is opening (debounce pending) freeze the face
         // instead of painting a waiting frame over the app screen.

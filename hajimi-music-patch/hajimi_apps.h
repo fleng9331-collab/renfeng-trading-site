@@ -5,7 +5,16 @@ namespace hajimi {
 // up/down = volume, # = stop + re-listen, * short/long = app menu (v28: honey game removed),
 // * long (600ms) = this menu. In app modes up/down/#/* are routed here
 // and never touch volume or HajimiResetChat.
-bool IsAppsActive();
+bool IsAppsActive();  // active || open_request || alarm_pending (busy)
+// v40: true only while the menu/app screen is really up (active).
+// # and the wake word gate on THIS, never on IsAppsActive: a stuck
+// open_request/alarm_pending must not swallow them forever.
+bool IsAppsVisible();
+// v40: alarm popup pending outside apps. Dismiss clears the pending
+// flag immediately (even if the apps task is stuck) and asks the task
+// to take the popup down; the caller then re-listens as usual.
+bool AlarmReminderPending();
+void DismissAlarmReminder();
 void AppsInit();        // start background task (water reminder), load NVS
 void OpenMenu();        // * long press in dialogue
 void AppsMoveKey(bool up, bool down);  // up/down press+release in apps

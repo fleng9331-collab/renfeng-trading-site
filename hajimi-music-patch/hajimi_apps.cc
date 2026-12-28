@@ -267,6 +267,7 @@ std::atomic<bool> pressed[2]{};
 
 std::atomic<bool> water_pending{false};
 std::atomic<bool> alarm_pending{false};
+std::atomic<bool> alarm_dismiss_request{false};  // v40
 std::atomic<int> water_ack{0};
 
 int64_t repeat_at[2]{};
@@ -1684,6 +1685,12 @@ static void SetWater(bool enabled, int64_t now) {
 }
 
 static void ReminderTick(int64_t now) {
+    // v40: # / wake word outside apps dismissed the alarm: take the
+    // popup down now (pending flag was already cleared by the caller).
+    if (alarm_dismiss_request.exchange(false) &&
+        notice == NOTICE_ALARM)
+        DismissNotice();
+
     int ack = water_ack.exchange(0);
 
     if (ack != 0)
@@ -10554,6 +10561,19 @@ bool IsAppsActive() {
            alarm_pending.load();
 }
 
+bool IsAppsVisible() {
+    return active.load();
+}
+
+bool AlarmReminderPending() {
+    return alarm_pending.load();
+}
+
+void DismissAlarmReminder() {
+    alarm_pending.store(false);
+    alarm_dismiss_request.store(true);
+}
+
 void AppsInit() {
     if (started.exchange(true))
         return;
@@ -10635,6 +10655,7 @@ void AppsMoveKey(bool up, bool down) {
 
     if (water_pending.load() && up) {
         water_ack.store(2);
+        water_pending.store(false);  // v40: never swallow the next key
         return;
     }
 
@@ -10648,6 +10669,7 @@ void AppsMoveKey(bool up, bool down) {
 void AppsPrimaryKey() {
     if (water_pending.load()) {
         water_ack.store(1);
+        water_pending.store(false);  // v40: second # re-listens
         return;
     }
 
@@ -10660,6 +10682,7 @@ void AppsStarKey() {
     // 本接口只负责应用内返回及提醒处理。
     if (water_pending.load()) {
         water_ack.store(2);
+        water_pending.store(false);  // v40
         return;
     }
 

@@ -201,8 +201,14 @@ if "HAJIMI v15 buttons" not in b:
         // reminder is pending in dialogue, # = drank, up = snooze.
         hajimi::AppsInit();  // background water-reminder task + NVS
         volume_up_button_.OnPressDown([this]() {
-            if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(true, true); return; }
-            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(false); return; }
+            // v40: only a really-visible app screen captures keys;
+            // open_request/alarm_pending/water no longer swallow them.
+            if (hajimi::IsAppsVisible()) { hajimi::AppsMoveKey(true, true); return; }
+            if (hajimi::WaterReminderPending()) {
+                hajimi::WaterReminderAck(false);
+                GetDisplay()->ShowNotification("喝水延后");
+                return;
+            }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
             if (volume > 100) volume = 100;
@@ -213,7 +219,7 @@ if "HAJIMI v15 buttons" not in b:
             hajimi::AppsMoveKey(true, false);
         });
         volume_down_button_.OnPressDown([this]() {
-            if (hajimi::IsAppsActive()) { hajimi::AppsMoveKey(false, true); return; }
+            if (hajimi::IsAppsVisible()) { hajimi::AppsMoveKey(false, true); return; }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) volume = 0;
@@ -223,16 +229,26 @@ if "HAJIMI v15 buttons" not in b:
         volume_down_button_.OnPressUp([]() {
             hajimi::AppsMoveKey(false, false);
         });
-        star_button_.OnClick([]() {
+        star_button_.OnClick([this]() {
             // HAJIMI v28: short * opens app menu; in apps * = back.
             // (Honey game deleted in v28: no menu item, no key.)
-            if (hajimi::IsAppsActive()) { hajimi::AppsStarKey(); return; }
+            // v40: alarm popup outside apps: * just closes it.
+            if (hajimi::IsAppsVisible()) { hajimi::AppsStarKey(); return; }
+            if (hajimi::AlarmReminderPending()) {
+                hajimi::DismissAlarmReminder();
+                GetDisplay()->ShowNotification("闹钟已关");
+                return;
+            }
             hajimi::OpenMenu();
         });
-        star_button_.OnLongPress([]() {
-            if (!hajimi::IsAppsActive()) {
-                hajimi::OpenMenu();
+        star_button_.OnLongPress([this]() {
+            if (hajimi::IsAppsVisible()) return;
+            if (hajimi::AlarmReminderPending()) {
+                hajimi::DismissAlarmReminder();
+                GetDisplay()->ShowNotification("闹钟已关");
+                return;
             }
+            hajimi::OpenMenu();
         });
 '''
     m = re.search(r"(void InitializeButtons\(\) \{)", b)
@@ -262,8 +278,9 @@ if "HAJIMI v13 K3" not in b:
     if "app.ToggleChatState();" not in b:
         sys.exit("FATAL: app.ToggleChatState() not found in board cc")
     b = b.replace("app.ToggleChatState();",
-                  "            if (hajimi::IsAppsActive()) { hajimi::AppsPrimaryKey(); return; }  // HAJIMI v15 # in apps\n"
-                  "            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(true); return; }  // v15 water\n"
+                  "            if (hajimi::IsAppsVisible()) { hajimi::AppsPrimaryKey(); return; }  // HAJIMI v40 # in visible apps only\n"
+                  "            if (hajimi::AlarmReminderPending()) hajimi::DismissAlarmReminder();  // v40: close alarm, then re-listen below\n"
+                  "            if (hajimi::WaterReminderPending()) { hajimi::WaterReminderAck(true); if (auto d = Board::GetInstance().GetDisplay()) d->ShowNotification(\"已喝水\"); return; }  // v40 water ack, next # re-listens\n"
                   "            if (hajimi::IsLocalSongPlaying()) hajimi::StopLocalSong();  // HAJIMI v13 K3\n"
                   "            app.HajimiResetChat();", 1)
     print("board: K3 # -> OnPressDown + stop music + HajimiResetChat")
@@ -416,14 +433,20 @@ if "HAJIMI v14 game" not in app:
     app = app.replace(
         "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();",
         "namespace hajimi { bool IsLocalSongPlaying(); void StopLocalSong();"
-        " bool IsGameActive(); bool IsAppsActive();", 1)
+        " bool IsGameActive(); bool IsAppsActive(); bool IsAppsVisible();"
+        " bool AlarmReminderPending(); void DismissAlarmReminder();"
+        " bool WaterReminderPending(); void WaterReminderAck(bool);", 1)
     wake_anchor = "void Application::HandleWakeWordDetectedEvent() {"
     if wake_anchor not in app:
         sys.exit("FATAL: HandleWakeWordDetectedEvent not found; see DIAG above")
     app = app.replace(
         wake_anchor,
-        wake_anchor + "\n    if (hajimi::IsGameActive() || hajimi::IsAppsActive()) return;"
-        "  // HAJIMI v14/v15: wake ignored in game/apps, re-enabled on exit", 1)
+        wake_anchor + "\n    if (hajimi::IsGameActive() || hajimi::IsAppsVisible()) return;"
+        "  // HAJIMI v40: wake ignored only in game/visible apps"
+        "\n    if (hajimi::AlarmReminderPending()) hajimi::DismissAlarmReminder();"
+        "  // v40: wake closes the alarm popup, then chats"
+        "\n    if (hajimi::WaterReminderPending()) hajimi::WaterReminderAck(false);"
+        "  // v40: wake snoozes the water popup, then chats", 1)
     app += r"""
 
 // HAJIMI v14 game: enter = stop conversation cleanly (abort speaking,
@@ -445,9 +468,21 @@ void Application::HajimiSetGameMode(bool enter) {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(false);
-        } else if (GetDeviceState() == kDeviceStateIdle) {
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
+        } else {
+            // v40: leaving apps must re-arm the wake engine. Force
+            // it once idle; if the state has not settled to idle yet,
+            // wait bounded instead of silently skipping (that left
+            // 你好哈基米 dead after returning home). Never force wake
+            // on while listening/speaking: it would steal mic frames
+            // from the encoder (v13 root cause).
+            for (int i = 0; i < 20; ++i) {
+                if (GetDeviceState() == kDeviceStateIdle) {
+                    audio_service_.EnableVoiceProcessing(false);
+                    audio_service_.EnableWakeWordDetection(true);
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
         }
     });
 }
