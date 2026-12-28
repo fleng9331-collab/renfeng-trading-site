@@ -147,8 +147,11 @@ char g_snap_emotion[24] = "neutral";
 // then falls back to the normal waiting/rest animation. While she is
 // speaking the server emotion label wins; the override expiry is
 // pushed out so it still shows briefly after the reply ends.
-char g_override_emotion[24] = "";
-std::atomic<int> g_override_until_s{0};  // seconds since boot
+// v39: override is an atomic index into kEmotionDescs (no racy char[]
+// shared between the MCP tool thread and AnimatorTask) with a
+// millisecond deadline.
+std::atomic<int> g_override_idx{-1};
+std::atomic<int64_t> g_override_until_ms{0};
 
 struct EmotionDesc { const char* name; const char* zh; const char* pose; };
 // v37: all 60 expressions she can make (23 server labels +
@@ -260,7 +263,7 @@ struct FrameSet { const char* base; const char* frames[16]; int count; int perio
 const FrameSet kFrameSets[] = {
     // Speaking neutral keeps the gentle head tilt (user-confirmed),
     // slowed to 900ms/step so it reads as a soft sway, not flicker.
-    {"neutral", {"neutral_2", "neutral", "neutral_2", "neutral_blink", "neutral_2", "neutral", "neutral_2", "neutral_blink"}, 8, 900},
+    {"neutral", {"neutral_2", "neutral", "neutral_2", "neutral", "neutral_2", "neutral"}, 6, 900},
     {"happy", {"smile", "smile_2", "happy", "happy_wave", "grin", "happy_wave2", "happy_shake", "smile", "happy_shake2", "happy"}, 10, 900},
     {"laughing", {"grin", "grin_2", "laughing", "laughing_shake", "grin_3", "laughing_2", "laughing_3", "grin"}, 8, 900},
     {"greeting", {"greeting", "greeting_wave", "greeting_wave2", "greeting_wave", "greeting", "greeting_wave"}, 6, 900},
@@ -268,7 +271,7 @@ const FrameSet kFrameSets[] = {
     {"sad", {"sad", "sad_2", "sad_rain", "sad_rain1", "sad_rain2", "sad_rain1", "sad", "sad_2"}, 8, 1100},
     {"crying", {"crying", "crying_2", "crying_3", "crying_2", "crying", "crying_2", "crying_3", "crying"}, 8, 1000},
     {"melancholy", {"melancholy", "melancholy_3", "melancholy1", "melancholy2", "melancholy1", "melancholy", "melancholy_3", "melancholy"}, 8, 1100},
-    {"relaxed", {"neutral_2", "neutral", "neutral_blink", "neutral_2", "neutral", "neutral_2"}, 6, 1000},
+    {"relaxed", {"neutral_2", "neutral", "neutral_2", "neutral"}, 4, 1000},
     {"sleepy", {"yawning", "yawning_2", "sleepy", "sleepy_zzz", "sleepy_zzz2", "sleepy_2", "yawning", "sleepy_zzz"}, 8, 1100},
     {"thinking", {"thinking", "thinking_2", "thinking_tilt", "thinking_3", "thinking_tilt", "thinking", "thinking_2", "thinking"}, 8, 1000},
     {"surprised", {"surprised", "surprised_2", "surprised_3", "surprised_2", "surprised", "surprised_3"}, 6, 900},
@@ -353,8 +356,15 @@ const char* const kWaitPoseDescs[] = {
     "双手托腮看着冷风，慢慢眨眼",
 };
 constexpr int64_t kWaitPoseMs = 30000;
-constexpr int64_t kBlinkEveryMs = 4600;
-constexpr int64_t kBlinkMs = 220;
+// v39 independent blink: random 2.8-5.5s interval, eyes closed only
+// 120-160ms (was a fixed 4.6s phase tied to pose start, 220ms, plus
+// 900ms closed-eye steps inside the speaking sequences).
+constexpr int64_t kBlinkMinMs = 2800;
+constexpr int64_t kBlinkMaxMs = 5500;
+constexpr int64_t kBlinkClosedMinMs = 120;
+constexpr int64_t kBlinkClosedMaxMs = 160;
+constexpr int64_t kModeDebounceMs = 400;  // v39 mode debounce
+constexpr int64_t kOverrideAfterSpeakMs = 2500;
 
 struct TimedFrame { const char* frame; int ms; };
 const TimedFrame kRestCycle[] = {
@@ -382,22 +392,75 @@ void AnimatorTask(void*) {
     int idx = 0;
     char current[24] = "";
     char last_applied[24] = "";
+    int64_t last_apply_ms = 0;
 
     int64_t idle_since = esp_timer_get_time() / 1000;
-    int64_t wait_since = idle_since;
+    int64_t wait_accum_ms = 0;   // v39: pose phase kept across modes
+    int64_t last_tick = idle_since;
     int64_t speak_next = 0;
     int64_t nod_until = 0;   // nod+blink after listening ends
     bool was_listening = false;
+    bool was_speaking = false;
 
-    // 0 waiting, 1 rest, 2 speaking, 3 apps/game, 4 listening, 5 music
+    // v39 independent blink timer (own timestamps, unrelated to pose
+    // rotation phase).
+    uint32_t rng = static_cast<uint32_t>(idle_since) ^ 0x9e3779b9u;
+    auto rand_ms = [&](int64_t lo, int64_t hi) {
+        rng = rng * 1664525u + 1013904223u;
+        return lo + static_cast<int64_t>((rng >> 8) %
+                                         static_cast<uint32_t>(hi - lo + 1));
+    };
+    int64_t blink_next = idle_since + rand_ms(kBlinkMinMs, kBlinkMaxMs);
+    int64_t blink_until = 0;
+    auto blinking = [&](int64_t now) {
+        if (now >= blink_next && now >= blink_until) {
+            blink_until = now + rand_ms(kBlinkClosedMinMs, kBlinkClosedMaxMs);
+            blink_next = blink_until + rand_ms(kBlinkMinMs, kBlinkMaxMs);
+        }
+        return now < blink_until;
+    };
+
+    // v39 mode debounce: a raw input must stay put 400ms before the
+    // mode follows it, so state flapping at conversation edges no
+    // longer thrashes frames / revives a stale override.
+    struct Debounced {
+        bool stable = false, pending = false, init = false;
+        int64_t since = 0;
+        bool Update(bool raw, int64_t now) {
+            if (!init) { stable = pending = raw; init = true; return stable; }
+            if (raw == stable) { pending = raw; return stable; }
+            if (raw != pending) { pending = raw; since = now; return stable; }
+            if (now - since >= kModeDebounceMs) stable = raw;
+            return stable;
+        }
+    };
+    Debounced d_idle, d_listening, d_speaking, d_music, d_apps;
+
+    // 0 waiting, 1 rest, 2 speaking, 3 apps/game, 4 listening, 5 music,
+    // 6 self-chosen override
     int prev_mode = -1;
+    // v39: entering a mode forces re-apply (clears dedup), so a frame
+    // overwritten externally via SetEmotion is repainted on re-entry
+    // instead of being swallowed by the apply() dedup forever.
+    auto enter = [&](int mode) {
+        if (prev_mode != mode) {
+            prev_mode = mode;
+            last_applied[0] = '\0';
+            return true;
+        }
+        return false;
+    };
 
-    auto apply = [&](const char* frame) {
-        if (strcmp(frame, last_applied) == 0) return;
+    auto apply = [&](const char* frame, int64_t now) {
+        // Periodic refresh (2s) also repairs external overwrites
+        // within a mode.
+        if (strcmp(frame, last_applied) == 0 && now - last_apply_ms < 2000)
+            return;
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
+        last_apply_ms = now;
         g_applying_frame = true;
         display->SetEmotion(frame);
         g_applying_frame = false;
@@ -410,16 +473,23 @@ void AnimatorTask(void*) {
         g_snap_idle_s = static_cast<int>(idle_s);
     };
 
-    auto blink_frame = [&](const char* pose, const char* blink,
-                           int64_t since) {
-        const int64_t t = (esp_timer_get_time() / 1000 - since) %
-                          kBlinkEveryMs;
-        return t >= kBlinkEveryMs - kBlinkMs ? blink : pose;
-    };
-
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(50));  // v39: 50ms poll for blink timing
         const int64_t now = esp_timer_get_time() / 1000;
+        const int64_t dt = now - last_tick;
+        last_tick = now;
+        if (prev_mode == 0) wait_accum_ms += dt;  // pose phase preserved
+
+        // v39: override expiry is checked before ALL mode branches
+        // (was only reached in idle, so it stuck after returning home
+        // from apps/speaking/listening).
+        int override_idx = g_override_idx.load();
+        if (override_idx >= 0 && now >= g_override_until_ms.load()) {
+            g_override_idx.store(-1);
+            g_override_until_ms.store(0);
+            override_idx = -1;
+            if (prev_mode == 6) prev_mode = -1;  // force waiting re-entry
+        }
 
         char base[24];
         strncpy(base, g_base_emotion, sizeof(base) - 1);
@@ -430,26 +500,43 @@ void AnimatorTask(void*) {
             g_base_changed = false;
             idx = 0;
             speak_next = 0;
-            strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
-            g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
+            if (override_idx < 0) {
+                strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
+                g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
+            }
         }
 
-        if (IsGameActive() || IsAppsActive()) {
+        const auto state = Application::GetInstance().GetDeviceState();
+        const bool idle = d_idle.Update(
+            state == kDeviceStateIdle || state == kDeviceStateStarting, now);
+        const bool listening =
+            d_listening.Update(state == kDeviceStateListening, now);
+        const bool speaking = d_speaking.Update(
+            state == kDeviceStateSpeaking || state == kDeviceStateNotifying,
+            now);
+        const bool music = d_music.Update(g_playing.load(), now);
+        const bool raw_apps = IsGameActive() || IsAppsActive();
+        const bool apps = d_apps.Update(raw_apps, now);
+        // While an app is opening (debounce pending) freeze the face
+        // instead of painting a waiting frame over the app screen.
+        if (raw_apps && !apps) continue;
+
+        // v39: speaking->idle renews the override exactly once (+2.5s)
+        // so it shows briefly after the reply; it is no longer pushed
+        // out every tick while speaking (that revived it forever).
+        if (was_speaking && !speaking && override_idx >= 0 &&
+            now < g_override_until_ms.load()) {
+            g_override_until_ms.store(now + kOverrideAfterSpeakMs);
+        }
+        was_speaking = speaking;
+
+        if (apps) {
             idle_since = now;
-            wait_since = now;
-            prev_mode = 3;
+            enter(3);
             was_listening = false;
             snap(3, "在小应用里陪冷风", 0);  // v36; detail via AppsScreenState
             continue;
         }
-
-        const auto state = Application::GetInstance().GetDeviceState();
-        const bool idle = state == kDeviceStateIdle ||
-                          state == kDeviceStateStarting;
-        const bool listening = state == kDeviceStateListening;
-        const bool speaking = state == kDeviceStateSpeaking ||
-                              state == kDeviceStateNotifying;
-        const bool music = g_playing.load();
 
         if (!idle || music) idle_since = now;
 
@@ -460,21 +547,20 @@ void AnimatorTask(void*) {
 
         if (now < nod_until && speaking) {
             // bowed blink, then eyes-open ear pose, then speaking set
-            apply(now < nod_until - 300 ? "greeting_3" : "neutral_tilt");
-            prev_mode = 2;
+            enter(2);
+            apply(now < nod_until - 300 ? "greeting_3" : "neutral_tilt", now);
             snap(2, "点头眨眼，正要开口说话", 0);  // v36
             continue;
         }
 
         // Music: guitar + headphones frames only, slow sway.
         if (music && !speaking) {
-            if (prev_mode != 5) { idx = 0; speak_next = 0; }
-            prev_mode = 5;
+            if (enter(5)) { idx = 0; speak_next = 0; }
             snap(5, "抱着吉他戴着耳机，摇头享受《圣诞结》", 0);  // v36
             if (now < speak_next) continue;
             static const char* const kMusic[] = {
                 "relaxed_2", "relaxed_note2", "relaxed_2", "relaxed_note2"};
-            apply(kMusic[idx % 4]);
+            apply(kMusic[idx % 4], now);
             idx = (idx + 1) % 4;
             speak_next = now + 1400;
             continue;
@@ -482,24 +568,27 @@ void AnimatorTask(void*) {
 
         // Speaking: animation follows the server emotion family.
         if (speaking) {
-            if (prev_mode != 2) { idx = 0; speak_next = 0; }
-            prev_mode = 2;
-            {  // v36 snapshot + keep self-chosen emotion for after reply
+            if (enter(2)) { idx = 0; speak_next = 0; }
+            {
                 const EmotionDesc* d = FindEmotionDesc(current);
                 snap(2, d ? d->pose : "正在说话", 0);
-                if (g_override_until_s.load() > 0)
-                    g_override_until_s = static_cast<int>(now / 1000) + 6;
             }
             const FrameSet* set = nullptr;
             for (const auto& fs : kFrameSets) {
                 if (strcmp(fs.base, current) == 0) { set = &fs; break; }
             }
             if (!set) {  // unknown emotion: calm neutral, no guitar/phones
-                apply(blink_frame("neutral_2", "neutral_blink", wait_since));
+                apply(blinking(now) ? "neutral_blink" : "neutral_2", now);
+                continue;
+            }
+            const bool calm = strcmp(current, "neutral") == 0 ||
+                              strcmp(current, "relaxed") == 0;
+            if (calm && blinking(now)) {
+                apply("neutral_blink", now);  // v39 short blink overlay
                 continue;
             }
             if (now < speak_next) continue;
-            apply(set->frames[idx % set->count]);
+            apply(set->frames[idx % set->count], now);
             idx = (idx + 1) % set->count;
             speak_next = now + set->period_ms;
             continue;
@@ -507,67 +596,59 @@ void AnimatorTask(void*) {
 
         // Listening: hand to ear, held; blink only, no pose rotation.
         if (listening) {
-            if (prev_mode != 4) wait_since = now;
-            prev_mode = 4;
+            enter(4);
             snap(4, "手贴着耳朵认真听冷风说话，只眨眼", 0);  // v36
-            apply(blink_frame("neutral_tilt", "neutral_5", wait_since));
+            apply(blinking(now) ? "neutral_5" : "neutral_tilt", now);
             continue;
         }
 
         // v36 self-chosen emotion (self.face.set_emotion): only while
-        // idle, a few seconds, then automatic fall-back to waiting/rest
-        // below. Never fights speaking (server label) or listening.
-        if (idle && g_override_until_s.load() > now / 1000) {
-            if (prev_mode != 6) { idx = 0; speak_next = 0; }
-            prev_mode = 6;
-            const EmotionDesc* d = FindEmotionDesc(g_override_emotion);
-            snap(6, d ? d->pose : "做着自己选的表情",
-                 (now - idle_since) / 1000);
-            strncpy(g_snap_emotion, g_override_emotion,
-                    sizeof(g_snap_emotion) - 1);
+        // idle; expiry already handled at the top of the loop (v39).
+        if (idle && override_idx >= 0) {
+            if (enter(6)) { idx = 0; speak_next = 0; }
+            const EmotionDesc& d = kEmotionDescs[override_idx];
+            snap(6, d.pose, (now - idle_since) / 1000);
+            strncpy(g_snap_emotion, d.name, sizeof(g_snap_emotion) - 1);
             g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
+            const bool calm = strcmp(d.name, "neutral") == 0 ||
+                              strcmp(d.name, "relaxed") == 0;
+            if (calm && blinking(now)) {
+                apply("neutral_blink", now);
+                continue;
+            }
             const FrameSet* set = nullptr;
             for (const auto& fs : kFrameSets) {
-                if (strcmp(fs.base, g_override_emotion) == 0) {
-                    set = &fs;
-                    break;
-                }
+                if (strcmp(fs.base, d.name) == 0) { set = &fs; break; }
             }
             if (set && now >= speak_next) {
-                apply(set->frames[idx % set->count]);
+                apply(set->frames[idx % set->count], now);
                 idx = (idx + 1) % set->count;
                 speak_next = now + set->period_ms;
             }
             continue;
         }
-        if (g_override_until_s.load() != 0 &&
-            g_override_until_s.load() <= now / 1000) {
-            g_override_until_s = 0;  // expired: fall back below
-            strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
-            g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
-            if (prev_mode == 6) prev_mode = -1;  // re-enter waiting/rest
-        }
 
         // Rest after five minutes idle.
         if (idle && now - idle_since >= kRestAfterIdleMs) {
-            if (prev_mode != 1) wait_since = now;
-            prev_mode = 1;
+            static int64_t rest_since = 0;
+            if (enter(1)) rest_since = now;
             snap(1, "困了：打哈欠、垂头，头上冒 ZZZ，在休息睡觉",
                  (now - idle_since) / 1000);  // v36
-            apply(FrameAt(kRestCycle, kRestCycleCount, now - wait_since));
+            apply(FrameAt(kRestCycle, kRestCycleCount, now - rest_since), now);
             continue;
         }
 
-        // Waiting: 5 poses facing the user, ~30s each, slow blink.
-        if (prev_mode != 0) wait_since = now;
-        prev_mode = 0;
-        const int64_t elapsed = now - wait_since;
-        const int pose_idx =
-            static_cast<int>((elapsed / kWaitPoseMs) % kWaitPoseCount);
+        // Waiting: 5 poses facing the user, ~30s each. Pose phase is
+        // accumulated only while waiting (v39: returning home resumes
+        // the pose instead of restarting at pose 0); blink runs on
+        // its own random timer.
+        enter(0);
+        const int pose_idx = static_cast<int>(
+            (wait_accum_ms / kWaitPoseMs) % kWaitPoseCount);
         const PoseStep& step = kWaitPoses[pose_idx];
         snap(0, kWaitPoseDescs[pose_idx],
              idle ? (now - idle_since) / 1000 : 0);  // v36
-        apply(blink_frame(step.pose, step.blink, wait_since));
+        apply(blinking(now) ? step.blink : step.pose, now);
     }
 }
 
@@ -818,9 +899,8 @@ bool SetSelfEmotion(const char* emotion, std::string* msg) {
         *msg = "现在在小应用里，屏幕上是应用画面，表情先不切；退出应用后再选表情";
         return false;
     }
-    strncpy(g_override_emotion, d->name, sizeof(g_override_emotion) - 1);
-    g_override_emotion[sizeof(g_override_emotion) - 1] = '\0';
-    g_override_until_s = static_cast<int>(esp_timer_get_time() / 1000000) + 8;
+    g_override_idx.store(static_cast<int>(d - kEmotionDescs));
+    g_override_until_ms.store(esp_timer_get_time() / 1000 + 8000);
     StartAnimatorOnce();
     *msg = "好的，你已经选了「";
     *msg += d->zh;

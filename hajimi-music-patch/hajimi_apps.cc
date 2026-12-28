@@ -273,7 +273,10 @@ int64_t repeat_at[2]{};
 
 bool inside = false;
 bool leaving = false;
-bool sound_request = false;
+// v39: typed sound request. Only the alarm gets the synthesized
+// melody; every other reminder/game sound stays OGG_POPUP as before.
+enum SoundKind { SOUND_NONE = 0, SOUND_POPUP, SOUND_ALARM };
+SoundKind sound_request = SOUND_NONE;
 bool restart_request = false;
 bool music_request = false;
 bool music_stop_request = false;
@@ -507,6 +510,61 @@ static void PlayBeatPcm(bool strong) {
     }
     Application::GetInstance().GetAudioService()
         .PushPcmToPlaybackQueue(std::move(pcm), nullptr);
+}
+
+// v39 alarm melody: original ascending tune (~2s), synthesized as one
+// 24kHz mono PCM buffer with a trapezoidal envelope per note (15ms
+// attack / 45ms release, no clicks) and pushed to the playback queue
+// in a single task from a helper task, so the UI loop never blocks.
+struct ToneNote { int freq_hz; int ms; };
+static void PlayToneSeq(const ToneNote* notes, int count) {
+    constexpr int kSampleRate = 24000;
+    int total_ms = 0;
+    for (int i = 0; i < count; ++i) total_ms += notes[i].ms;
+    std::vector<int16_t> pcm(kSampleRate * total_ms / 1000, 0);
+    constexpr float kTwoPi = 6.28318530718f;
+    int pos = 0;
+    for (int n = 0; n < count; ++n) {
+        const int samples = kSampleRate * notes[n].ms / 1000;
+        const int attack = kSampleRate * 15 / 1000;
+        const int release = kSampleRate * 45 / 1000;
+        for (int i = 0; i < samples && pos + i < (int)pcm.size(); ++i) {
+            if (notes[n].freq_hz <= 0) continue;  // rest
+            const float t = static_cast<float>(i) / kSampleRate;
+            float env = 1.0f;
+            if (i < attack) env = static_cast<float>(i) / attack;
+            if (i > samples - release)
+                env = static_cast<float>(samples - i) / release;
+            const float f = static_cast<float>(notes[n].freq_hz);
+            const float wave = (sinf(kTwoPi * f * t) +
+                                0.25f * sinf(kTwoPi * f * 2.0f * t) +
+                                0.08f * sinf(kTwoPi * f * 3.0f * t)) / 1.33f;
+            pcm[pos + i] = static_cast<int16_t>(Clamp(
+                static_cast<int>(wave * env * 0.55f * 32767.0f),
+                -32767, 32767));
+        }
+        pos += samples;
+    }
+    Application::GetInstance().GetAudioService()
+        .PushPcmToPlaybackQueue(std::move(pcm), nullptr);
+}
+
+static void PlayAlarmMelody() {
+    // Original rising phrase: C5 E5 G5 C6 | B5 G5 A5 C6(hold)
+    static const ToneNote kAlarm[] = {
+        {523, 200}, {659, 200}, {784, 200}, {1047, 340},
+        {0, 60},
+        {988, 180}, {784, 180}, {880, 200}, {1047, 460},
+    };
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    auto task = [](void*) {
+        PlayToneSeq(kAlarm, sizeof(kAlarm) / sizeof(kAlarm[0]));
+        busy.store(false);
+        vTaskDelete(nullptr);
+    };
+    if (xTaskCreate(task, "hajimi_alarm", 6144, nullptr, 3, nullptr) != pdPASS)
+        busy.store(false);
 }
 
 struct BeatClock {
@@ -1597,7 +1655,7 @@ static void ShowNotice(Notice type, int64_t now) {
         now + (type == NOTICE_ALARM ? 30000 : 15000);
 
     notice_next_sound = now + 4000;
-    sound_request = true;
+    sound_request = type == NOTICE_ALARM ? SOUND_ALARM : SOUND_POPUP;
 
     if (type == NOTICE_ALARM)
         alarm_pending.store(true);
@@ -1658,7 +1716,7 @@ static void ReminderTick(int64_t now) {
         now >= notice_next_sound &&
         now < notice_until) {
 
-        sound_request = true;
+        sound_request = SOUND_ALARM;
         notice_next_sound = now + 4000;
     }
 
@@ -1740,7 +1798,7 @@ static void FlipMemory(int64_t now) {
         memory.first = -1;
         memory.second = -1;
 
-        sound_request = true;
+        sound_request = SOUND_POPUP;
     } else {
         memory.hide_at = now + 950;
     }
@@ -1839,7 +1897,7 @@ static void SnakeTick(int64_t now) {
 
         snake.running = false;
         snake.over = true;
-        sound_request = true;
+        sound_request = SOUND_POPUP;
         return;
     }
 
@@ -1851,7 +1909,7 @@ static void SnakeTick(int64_t now) {
 
         snake.running = false;
         snake.over = true;
-        sound_request = true;
+        sound_request = SOUND_POPUP;
         return;
     }
 
@@ -1890,7 +1948,7 @@ static void DiceTick(int64_t now) {
     if (now >= dice_end) {
         dice_rolling = false;
         dice_display = dice_result;
-        sound_request = true;
+        sound_request = SOUND_POPUP;
         return;
     }
 
@@ -10336,11 +10394,15 @@ static void HandleExternal(int64_t now) {
         music_message_until = now + 1800;
     }
 
-    if (sound_request) {
-        sound_request = false;
-
-        Application::GetInstance().PlaySound(
-            Lang::Sounds::OGG_POPUP);
+    if (sound_request != SOUND_NONE) {
+        const SoundKind kind = sound_request;
+        sound_request = SOUND_NONE;
+        if (kind == SOUND_ALARM) {
+            PlayAlarmMelody();
+        } else {
+            Application::GetInstance().PlaySound(
+                Lang::Sounds::OGG_POPUP);
+        }
     }
 
     // Wood-fish pops land on mallet contact, one per press.
