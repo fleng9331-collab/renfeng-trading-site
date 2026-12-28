@@ -159,7 +159,8 @@ diag("board buttons/tools", b, r"(Button |InitializeButtons|InitializeTools|Lamp
 
 for f in ("hajimi_music.h", "hajimi_music.cc",
           "hajimi_game.h", "hajimi_game.cc",  # v14 game
-          "hajimi_apps.h", "hajimi_apps.cc"):  # v15 menu apps
+          "hajimi_apps.h", "hajimi_apps.cc",  # v15 menu apps
+          "hajimi_poses.h"):  # v29 pose frames
     shutil.copy(PATCH_DIR / f, BOARD / f)
     print(f"copied {f} -> {BOARD}")
 

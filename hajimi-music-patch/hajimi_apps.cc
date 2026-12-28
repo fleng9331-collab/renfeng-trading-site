@@ -1,11 +1,12 @@
 // hajimi_apps.cc
-// v28 small-app girl animations (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v29 per-app pose animations (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
 #include "hajimi_apps.h"
 #include "hajimi_game.h"
 #include "hajimi_music.h"
+#include "hajimi_poses.h"
 
 #include <atomic>
 #include <cmath>
@@ -151,6 +152,10 @@ static const char* const weekday_names[7] = {
 
 static int64_t Now() {
     return esp_timer_get_time() / 1000;
+}
+
+static float ClampF(float n, float lo, float hi) {
+    return n < lo ? lo : (n > hi ? hi : n);
 }
 
 static int Clamp(int n, int lo, int hi) {
@@ -1502,6 +1507,7 @@ int dice_display = 1;
 bool dice_rolling = false;
 
 int64_t dice_end = 0;
+int64_t dice_started = -10000;
 int64_t dice_next = 0;
 
 int wood_count = 0;
@@ -1852,7 +1858,8 @@ static void StartDice(int64_t now) {
     if (dice_rolling) return;
 
     dice_rolling = true;
-    dice_end = now + 750;
+    dice_started = now;
+    dice_end = now + 1500;  // v29: throw + bounce + settle
     dice_next = now;
 
     int limit =
@@ -1875,7 +1882,7 @@ static void DiceTick(int64_t now) {
         dice_display = 1 + Random(
             dice_mode == 0 ? 6 : (dice_mode == 1 ? 100 : 999));
 
-        dice_next = now + 75;
+        dice_next = now + 90;
     }
 }
 
@@ -6542,7 +6549,7 @@ static void DrawBeatRings(const Pen& p,
 enum GirlScene {
     GS_TOMATO = 1, GS_CLOCK, GS_WEATHER, GS_WATER, GS_STOPWATCH,
     GS_COUNTDOWN, GS_MEMORY, GS_WOOD, GS_ALARM, GS_CALENDAR,
-    GS_COUNTER, GS_WATER_HOME
+    GS_COUNTER, GS_WATER_HOME, GS_DICE
 };
 
 static uint16_t kGirlCanvas[124 * 124];
@@ -6631,6 +6638,79 @@ static void GirlRender(int size, float head_deg, float bob_src,
         reinterpret_cast<const uint8_t*>(kGirlCanvas);
 }
 
+
+// v29: render one 72x72 pose frame (same girl, per-app action) at
+// dest size with rotation (deg, around lower centre), squash
+// (scale_y), vertical bob in dest px. Bilinear sampling, background
+// from the packed flood-fill mask. No crossfade: pose changes are
+// masked by a brief squash dip in DrawGirlScene.
+static void PoseRender(int pose, int size, float rot_deg,
+                       float scale_y, float bob_px, uint32_t bg) {
+    size = Clamp(size, 16, 124);
+    const uint16_t* src = kPoseFrames[pose];
+    const uint8_t* mask = kPoseMasks[pose];
+    const uint16_t bg565 = GirlRgb565(bg);
+    const float rad = rot_deg * 3.14159265f / 180.0f;
+    const float cs = cosf(rad), sn = sinf(rad);
+    const float cx = size / 2.0f, cy = size * 0.82f;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            float dx = x + 0.5f - cx;
+            float dy = (y + 0.5f - bob_px - cy) / scale_y;
+            float rx = dx * cs + dy * sn + cx;
+            float ry = -dx * sn + dy * cs + cy;
+            // 1.14x centre zoom: pose content fills the frame
+            float sx = 36.0f + (rx - cx) * (72.0f / size) / 1.14f;
+            float sy = 38.0f + (ry - cy) * (72.0f / size) / 1.14f;
+            if (sx < -1 || sy < -1 || sx > 72 || sy > 72) {
+                kGirlCanvas[y * size + x] = bg565;
+                continue;
+            }
+            int x0 = static_cast<int>(floorf(sx));
+            int y0 = static_cast<int>(floorf(sy));
+            float fx = sx - x0, fy = sy - y0;
+            float r = 0, g = 0, b = 0, a = 0;
+            for (int j = 0; j < 2; ++j) {
+                for (int i = 0; i < 2; ++i) {
+                    int xx = x0 + i, yy = y0 + j;
+                    float wgt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+                    if (xx < 0 || yy < 0 || xx >= 72 || yy >= 72) {
+                        r += ((bg565 >> 11) & 31) * wgt;
+                        g += ((bg565 >> 5) & 63) * wgt;
+                        b += (bg565 & 31) * wgt;
+                        continue;
+                    }
+                    int idx = yy * 72 + xx;
+                    if (mask[idx >> 3] & (1 << (idx & 7))) {
+                        r += ((bg565 >> 11) & 31) * wgt;
+                        g += ((bg565 >> 5) & 63) * wgt;
+                        b += (bg565 & 31) * wgt;
+                    } else {
+                        uint16_t v = src[idx];
+                        r += ((v >> 11) & 31) * wgt;
+                        g += ((v >> 5) & 63) * wgt;
+                        b += (v & 31) * wgt;
+                        a += wgt;
+                    }
+                }
+            }
+            (void)a;
+            kGirlCanvas[y * size + x] = static_cast<uint16_t>(
+                (Clamp(static_cast<int>(r + 0.5f), 0, 31) << 11) |
+                (Clamp(static_cast<int>(g + 0.5f), 0, 63) << 5) |
+                Clamp(static_cast<int>(b + 0.5f), 0, 31));
+        }
+    }
+    kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+    kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
+    kGirlImage.header.w = size;
+    kGirlImage.header.h = size;
+    kGirlImage.header.stride = size * 2;
+    kGirlImage.data_size = size * size * 2;
+    kGirlImage.data =
+        reinterpret_cast<const uint8_t*>(kGirlCanvas);
+}
+
 static float GirlEase(float t) {
     t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
     return t * t * (3.f - 2.f * t);
@@ -6702,101 +6782,228 @@ static void DrawGirlScene(const Pen& p, int w, int h,
 
     int girl_size, girl_x, girl_y;
     if (home) {
-        girl_size = 124; girl_x = 2; girl_y = 1;
+        girl_size = 116; girl_x = 6; girl_y = 4;
     } else if (strip) {
         girl_size = h - 2; girl_x = 3; girl_y = 1;
     } else {
-        girl_size = h - 6; girl_x = 6; girl_y = 3;
+        girl_size = h - 4; girl_x = 2; girl_y = 2;
     }
     const int prop = strip ? h - 8 : 46;
     const int prop_x = w - prop - 6;
     const int prop_y = strip ? 4 : (h - prop) / 2;
 
-    float head = sinf(sway) * 2.0f;
-    float bob = sinf(sec * 6.2831853f / 3.6f) * 1.1f;
-    int lid = 0;
-    const int blink = static_cast<int>(now % 5200);
-    if (blink >= 4720 && blink < 4810) lid = 1;
-    else if (blink >= 4810 && blink < 4890) lid = 2;
-    else if (blink >= 4890 && blink < 4980) lid = 1;
-
-    // Per-scene motion offsets, decided before she is drawn.
-    float cup_lift = 0.0f;   // 0 = cup down, 1 = cup at mouth
+    // v29 pose selection: every app has her own hand/body action.
+    // Pose swaps happen at the bottom of a brief squash dip so the
+    // change reads as movement, never a jump cut or crossfade.
+    int pose = POSE_CHEEK;
+    float rot = sinf(sway) * 1.2f;
+    float bob = sinf(sec * 6.2831853f / 3.6f) * 1.0f;
+    float squash = 1.0f;
+    float cup_lift = 0.0f;   // water: 0 hold cup, 1 drinking
     float hit01 = 0.0f;
+
+    auto two_pose = [&](int a, int b, float cycle, float t_up,
+                        float t_down) {
+        // a -> b over [t_up, t_up+0.7], hold b, b -> a over
+        // [t_down, t_down+0.7]; returns blend 0..1 toward b and
+        // sets pose/squash/bob for the swap dip.
+        float blend;
+        if (cycle < t_up) blend = 0.0f;
+        else if (cycle < t_up + 0.7f)
+            blend = GirlEase((cycle - t_up) / 0.7f);
+        else if (cycle < t_down) blend = 1.0f;
+        else if (cycle < t_down + 0.7f)
+            blend = 1.0f - GirlEase((cycle - t_down) / 0.7f);
+        else blend = 0.0f;
+        pose = blend < 0.5f ? a : b;
+        const float dip = sinf(blend * 3.14159265f);
+        squash = 1.0f - dip * 0.07f;
+        bob += dip * 1.6f;
+        return blend;
+    };
+
     if (scene == GS_WATER || home) {
         const bool on = home || param > 0;
         if (on) {
-            // 5.2s cycle: rest, lift (ease), sip, lower, rest.
-            float cycle = fmodf(sec, 5.2f);
+            float cycle;
             if (home) {
-                // Ease in from the home pose: cup starts down and
-                // rises over the first 1.4s, no jump cut.
                 const float since =
                     static_cast<float>(now - notice_since) / 1000.0f;
-                if (since < 1.4f)
-                    cycle = since * (1.9f / 1.4f) + 0.9f;
-                else
-                    cycle = fmodf(since - 1.4f + 2.8f, 5.2f);
+                // Ease in from the home picture: hold-cup pose
+                // first, then she lifts the cup and drinks.
+                girl_size = 116;
+                cycle = since < 6.0f
+                    ? since
+                    : 1.0f + fmodf(since - 1.0f, 5.2f);
+            } else {
+                cycle = fmodf(sec, 5.2f);
             }
-            if (cycle < 0.9f) cup_lift = 0.0f;
-            else if (cycle < 2.1f)
-                cup_lift = GirlEase((cycle - 0.9f) / 1.2f);
-            else if (cycle < 3.4f) cup_lift = 1.0f;
-            else if (cycle < 4.4f)
-                cup_lift = 1.0f - GirlEase((cycle - 3.4f) / 1.0f);
-            else cup_lift = 0.0f;
-            head += cup_lift * -2.6f;      // tip back to sip
-            bob += cup_lift * -0.8f;
-            if (cup_lift > 0.85f) lid = 1; // content half-closed eyes
+            cup_lift = two_pose(POSE_HOLDCUP, POSE_DRINK,
+                                cycle, 0.9f, 3.6f);
+            rot += cup_lift * -2.0f;  // head tips back to drink
         } else {
-            lid = (now % 3400) < 1700 ? 1 : lid;
-            head += 1.5f;
+            pose = POSE_SLEEPY;
+            rot += 1.0f;
         }
     } else if (scene == GS_WOOD) {
         const int64_t age = now - wood_hit;
-        if (age >= 0 && age < 130)
-            hit01 = GirlEase(static_cast<float>(age) / 130.0f);
-        else if (age >= 130 && age < 460)
-            hit01 = 1.0f -
-                GirlEase(static_cast<float>(age - 130) / 330.0f);
-        head += hit01 * 3.2f;              // nod into the strike
-        bob += hit01 * 1.6f;
-        if (hit01 > 0.8f) lid = 2;
+        if (age >= 0 && age < 160) {
+            pose = POSE_WOOD_HIT;
+            hit01 = GirlEase(static_cast<float>(age) / 160.0f);
+            bob += hit01 * 1.5f;
+            squash = 1.0f - hit01 * 0.04f;
+        } else if (age >= 160 && age < 700) {
+            // mallet rises back up, swap at the dip
+            const float t =
+                GirlEase(static_cast<float>(age - 160) / 540.0f);
+            pose = t < 0.5f ? POSE_WOOD_HIT : POSE_WOOD_RAISE;
+            squash = 1.0f - sinf(t * 3.14159265f) * 0.06f;
+            hit01 = 1.0f - t;
+        } else {
+            pose = POSE_WOOD_RAISE;
+            bob += sinf(sec * 6.2831853f / 2.8f) * 0.8f;
+        }
     } else if (scene == GS_MEMORY) {
         const bool mismatch = (param / 100) % 10 == 1;
         const int64_t age = now - memory_match_at;
         if (mismatch) {
-            head += sinf(sec * 6.2831853f / 0.9f) * 2.4f;
-        } else if (age >= 0 && age < 800) {
-            bob -= sinf(static_cast<float>(age) / 800.0f *
-                        3.14159265f) * 3.0f;  // happy hop
-            lid = 1;
+            pose = POSE_CLOUDY;
+            rot += sinf(sec * 6.2831853f / 0.9f) * 3.0f;
+        } else if (age >= 0 && age < 900) {
+            pose = POSE_CARDS_MATCH;
+            bob -= sinf(static_cast<float>(age) / 900.0f *
+                        3.14159265f) * 3.0f;
+        } else {
+            pose = POSE_CARD_FLIP;
+            rot += sinf(sec * 6.2831853f / 3.2f) * 1.6f;
         }
-    } else if (scene == GS_TOMATO || scene == GS_COUNTDOWN) {
+    } else if (scene == GS_TOMATO) {
         const bool finished = (param / 1000) % 10 == 1;
+        const bool rest = (param / 2000) % 2 == 1;
+        const bool running = (param / 4000) % 2 == 1;
         if (finished) {
+            pose = POSE_CHEER;
             bob -= fabsf(sinf(sec * 6.2831853f / 1.6f)) * 2.6f;
-            lid = 1;
+        } else if (rest) {
+            pose = POSE_CHEEK;
+        } else if (running) {
+            // focus, then raise her wrist and check the watch,
+            // lower it, repeat -- 6s cycle
+            two_pose(POSE_FOCUS, POSE_WATCH,
+                     fmodf(sec, 6.0f), 2.6f, 5.0f);
+        } else {
+            pose = POSE_FOCUS;
+        }
+    } else if (scene == GS_COUNTDOWN) {
+        const bool finished = (param / 1000) % 10 == 1;
+        const bool running = (param / 4000) % 2 == 1;
+        if (finished) {
+            pose = POSE_CHEER;
+            bob -= fabsf(sinf(sec * 6.2831853f / 1.6f)) * 2.6f;
+        } else {
+            pose = POSE_HOURGLASS;
+            // she tilts the hourglass back and forth slowly
+            rot += sinf(sec * 6.2831853f / 4.8f) *
+                   (running ? 4.0f : 1.5f);
         }
     } else if (scene == GS_STOPWATCH) {
         const bool running = param >= 100000;
-        if (running)
-            head += sinf(sec * 6.2831853f) * 1.6f;  // nod each second
+        pose = POSE_STOPWATCH;
+        if (running) {
+            rot += sinf(sec * 6.2831853f) * 1.8f;
+            // thumb-press dip once a second
+            const float frac = fmodf(sec, 1.0f);
+            if (frac < 0.18f)
+                squash = 1.0f -
+                    sinf(frac / 0.18f * 3.14159265f) * 0.05f;
+        }
     } else if (scene == GS_ALARM) {
         const bool on = (param / 2000) % 2 == 1;
-        if (on) head += sinf(sec * 6.2831853f / 1.1f) * 1.4f;
-        else { lid = (now % 3400) < 1700 ? 1 : lid; head += 1.5f; }
+        if (on) {
+            pose = POSE_ALARM;
+            rot += sinf(sec * 6.2831853f / 0.55f) * 1.6f;
+            bob += fabsf(sinf(sec * 6.2831853f / 0.55f)) * 1.2f;
+        } else {
+            pose = POSE_SLEEPY;
+        }
     } else if (scene == GS_WEATHER) {
         const int code = param - 2;
-        if (code == 0)  // sunny: gentle bounce
-            bob -= fabsf(sinf(sec * 6.2831853f / 2.2f)) * 1.6f;
-        else if (code >= 51)  // rain/snow: huddle tilt
-            head += 2.0f;
+        if (param <= 1) {
+            pose = POSE_CLOUDY;
+        } else if (code == 0) {
+            pose = POSE_CHEER;  // sunny: happy
+            bob -= fabsf(sinf(sec * 6.2831853f / 2.2f)) * 1.8f;
+        } else if (code == 1 || code == 2 || code == 3 ||
+                   code == 45 || code == 48) {
+            pose = POSE_CLOUDY;  // overcast / fog: gloomy
+            rot += 1.2f;
+        } else if ((code >= 71 && code <= 77) ||
+                   code == 85 || code == 86) {
+            pose = POSE_SNOW;
+            rot += sinf(sec * 6.2831853f / 0.7f) * 1.0f;  // shiver
+        } else {
+            pose = POSE_RAIN;  // rain / thunderstorm: umbrella
+            rot += 1.6f;
+        }
     } else if (scene == GS_CLOCK) {
-        head += 1.8f;  // glance toward the dial
+        pose = POSE_CHEEK;
+        // head resting on her hand, swaying with the seconds
+        rot += sinf(sec * 3.14159265f) * 3.4f;
+        bob += fabsf(sinf(sec * 3.14159265f)) * 0.8f;
+    } else if (scene == GS_CALENDAR) {
+        pose = POSE_CALENDAR;
+        const int64_t age = now - calendar_changed_at;
+        if (age >= 0 && age < 700) {
+            const float t =
+                GirlEase(static_cast<float>(age) / 700.0f);
+            squash = 1.0f - sinf(t * 3.14159265f) * 0.08f;
+            rot += sinf(t * 3.14159265f) * 3.0f;
+        }
+    } else if (scene == GS_COUNTER) {
+        pose = POSE_COUNTER;
+        const int64_t age = now - counter_changed;
+        if (age >= 0 && age < 420) {
+            // finger presses the counter button
+            squash = 1.0f -
+                sinf(static_cast<float>(age) / 420.0f *
+                     3.14159265f) * 0.07f;
+            bob += sinf(static_cast<float>(age) / 420.0f *
+                        3.14159265f) * 1.4f;
+        }
+    } else if (scene == GS_DICE) {
+        const int mode = param / 100000;
+        const bool rolling = (param % 10) == 1;
+        const bool has_result = (param % 10) == 2;
+        const int64_t age = now - dice_started;
+        if (mode == 1) {  // fortune sticks
+            if (rolling) {
+                pose = POSE_FORTUNE_SHAKE;
+                rot += sinf(sec * 6.2831853f / 0.45f) * 3.2f;
+            } else if (has_result) {
+                pose = POSE_FORTUNE_UP;
+                bob -= fabsf(sinf(sec * 6.2831853f / 1.8f)) * 1.6f;
+            } else {
+                pose = POSE_FORTUNE_SHAKE;
+                rot += sinf(sec * 6.2831853f / 2.6f) * 1.6f;
+            }
+        } else {
+            if (rolling && age < 420) {
+                pose = POSE_DICE_THROW;
+                rot += 2.5f;
+                bob += 1.0f;
+            } else if (rolling || has_result) {
+                pose = POSE_DICE_POINT;
+                if (has_result)
+                    bob -= fabsf(sinf(sec * 6.2831853f / 1.8f)) *
+                           1.6f;
+            } else {
+                pose = POSE_DICE_HOLD;
+                bob += sinf(sec * 6.2831853f / 2.4f) * 1.0f;
+            }
+        }
     }
 
-    GirlRender(girl_size, head, bob, lid, bg, sway);
+    PoseRender(pose, girl_size, rot, squash, bob, bg);
     {
         lv_area_t area{};
         area.x1 = p.ox + girl_x;
@@ -6840,14 +7047,25 @@ static void DrawGirlScene(const Pen& p, int w, int h,
                           lit ? RED : LINE);
             }
         } else {
-            icon(prop_x, prop_y, prop, COUNTDOWN, percent, -1);
+            // she holds/flips the hourglass herself; right side
+            // shows progress dots + falling sand beside her
+            for (int i = 0; i < 12; ++i) {
+                const float ang =
+                    (i * 30 - 90) * 3.14159265f / 180.0f;
+                const int dx = pcx + static_cast<int>(
+                    cosf(ang) * 20.0f);
+                const int dy = pcy + static_cast<int>(
+                    sinf(ang) * 20.0f);
+                const bool lit = (100 - percent) * 12 / 100 > i;
+                px.Circle(dx, dy, lit ? 3 : 2,
+                          lit ? BLUE : LINE);
+            }
             if (running && !finished) {
-                // falling sand grains, smooth loop
                 for (int i = 0; i < 3; ++i) {
                     const float fall =
                         fmodf(sec * 0.9f + i * 0.33f, 1.0f);
-                    px.Circle(pcx, prop_y + 14 +
-                              static_cast<int>(fall * 16),
+                    px.Circle(pcx, pcy - 10 +
+                              static_cast<int>(fall * 20),
                               1, GOLD);
                 }
             }
@@ -6954,28 +7172,15 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     case GS_WATER:
     case GS_WATER_HOME: {
         const bool on = home || param > 0;
-        const int mouth_x = girl_x + girl_size * 62 / 124;
-        const int mouth_y = girl_y + girl_size * 78 / 124;
-        const int rest_x = home ? 104 : w - 26;
-        const int rest_y = home ? 110 : h - 20;
-        const int sip_x = mouth_x + girl_size / 10;
-        const int sip_y = mouth_y + girl_size / 5;
-        const int cx = static_cast<int>(
-            GirlLerp(rest_x, sip_x, cup_lift));
-        const int cy = static_cast<int>(
-            GirlLerp(rest_y, sip_y, cup_lift) -
-            sinf(cup_lift * 3.14159265f) * 6.0f);
-        const int level = on
-            ? 78 - static_cast<int>(cup_lift * 22.0f) : 30;
-        GirlCup(px, cx, cy, cup_lift, level,
-                home ? 26 : 20, home ? 30 : 24);
-        if (cup_lift > 0.85f) {
-            // little sip bubbles / hearts by the cup
+        // v29: the cup is in her hands, rim at her mouth, head
+        // back (POSE_DRINK) -- no cup drawn in front of her.
+        if (on && cup_lift > 0.85f) {
             const float bub = fmodf(sec * 1.4f, 1.0f);
-            px.Circle(cx + 16, cy - 14 -
-                      static_cast<int>(bub * 8), 2, SKY);
-            GirlHeart(px, mouth_x - girl_size / 4, mouth_y - 16,
-                      5, PINK);
+            const int hx = girl_x + girl_size * 82 / 100;
+            const int hy = girl_y + girl_size * 30 / 100;
+            px.Circle(hx, hy - static_cast<int>(bub * 10), 2, SKY);
+            GirlHeart(px, hx + 8, hy - 8, 5, PINK);
+            GirlSparkle(px, girl_x + 8, girl_y + 10, 3, GOLD);
         }
         if (!on)
             GirlZzz(px, w - 16, 14, 4, MUTED);
@@ -6984,8 +7189,18 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     case GS_STOPWATCH: {
         const bool running = param >= 100000;
         const int elapsed10 = param % 100000;
-        const int degree = (elapsed10 * 6) % 360;
-        icon(prop_x, prop_y, prop, STOPWATCH, degree, -1);
+        // she holds and presses the stopwatch; right side is a
+        // progress ring turning with the elapsed seconds
+        const float turns =
+            static_cast<float>(elapsed10 % 600) / 600.0f;
+        for (int i = 0; i < 24; ++i) {
+            const float ang = i * 6.2831853f / 24.0f;
+            const bool lit = turns * 24.0f > i;
+            px.Circle(pcx + static_cast<int>(sinf(ang) * 19.0f),
+                      pcy - static_cast<int>(cosf(ang) * 19.0f),
+                      lit ? 2 : 1, lit ? BLUE : LINE);
+        }
+        px.Circle(pcx, pcy, 3, RED);
         if (running) {
             // waving lap flag beside the watch
             const int wave = static_cast<int>(
@@ -7001,117 +7216,203 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     }
     case GS_MEMORY: {
         const int pairs = param % 10;
-        // two mini cards at right, front card flips slowly
-        const float flip =
-            0.5f + 0.5f * cosf(sec * 6.2831853f / 3.2f);
-        const int cw = 6 + static_cast<int>(flip * 14.0f);
-        px.RawRect(w - 30, 5, 20, 26, LAVENDER, 4);
-        px.RawRect(w - 30, 5, 20, 26, PURPLE, 4);
-        px.RawRect(w - 28, 7, 16, 22, WHITE, 3);
-        GirlHeart(px, w - 20, 16, 5, PINK);
-        px.RawRect(w - 12 - cw / 2, 5, cw, 26, BLUE, 4);
-        if (cw > 12)
-            px.Circle(w - 12, 18, 4, WHITE);
-        // hearts for matched pairs, in the middle
+        // she flips the card herself (POSE_CARD_FLIP); hearts
+        // for matched pairs on the right
         for (int i = 0; i < pairs && i < 4; ++i)
-            GirlHeart(px, girl_x + girl_size + 12 + i * 14,
+            GirlHeart(px, girl_x + girl_size + 16 + i * 16,
                       h / 2 + 2, 5, i % 2 ? RED : PINK);
         if (pairs == 4)
-            GirlSparkle(px, girl_x + girl_size + 8, 10, 4, GOLD);
+            GirlSparkle(px, girl_x + girl_size + 12, 10, 4, GOLD);
         break;
     }
     case GS_WOOD: {
-        icon(prop_x, prop_y + 4, prop, MOKUGYO,
-             static_cast<int>(hit01 * 12.0f), -1);
         const int64_t age = now - wood_hit;
+        const int fx = girl_x + girl_size * 58 / 100;
+        const int fy = girl_y + girl_size * 80 / 100;
         if (age >= 0 && age < 650) {
-            // sound ripple expanding from the mokugyo
             const float rip =
                 static_cast<float>(age) / 650.0f;
-            const int rr = 8 + static_cast<int>(rip * 22.0f);
+            const int rr = 8 + static_cast<int>(rip * 26.0f);
             const uint32_t col = BlendColor(
                 GOLD, bg, static_cast<int>(rip * 210.0f));
-            px.Line(pcx - rr, pcy - rr / 2, pcx - rr + 4,
-                    pcy - rr / 2 - 4, col, 2);
-            px.Line(pcx + rr, pcy - rr / 2, pcx + rr - 4,
-                    pcy - rr / 2 - 4, col, 2);
-            px.Circle(pcx, prop_y - 2 -
-                      static_cast<int>(rip * 6.0f), 2, col);
+            px.Line(fx - rr, fy - rr / 2, fx - rr + 4,
+                    fy - rr / 2 - 4, col, 2);
+            px.Line(fx + rr, fy - rr / 2, fx + rr - 4,
+                    fy - rr / 2 - 4, col, 2);
+            px.Circle(fx, fy - 14 -
+                      static_cast<int>(rip * 8.0f), 2, col);
         }
         if (param > 0 && param % 10 == 0 && age >= 0 && age < 900)
-            GirlHeart(px, pcx - 20, prop_y, 5, PINK);
+            GirlHeart(px, fx + 26, fy - 24, 5, PINK);
         break;
     }
     case GS_ALARM: {
         const bool on = (param / 2000) % 2 == 1;
-        const int seconds = (param % 2000) * 60;
-        const int shake = on
-            ? static_cast<int>(sinf(sec * 6.2831853f / 0.55f) *
-                               1.6f)
-            : 0;
-        icon(prop_x + shake, prop_y, prop, ALARM, seconds, -1);
         if (on) {
-            // ringing arcs either side of the bells, pulsing out
+            // ringing arcs around the alarm clock she is pressing
+            const int ax = girl_x + girl_size * 88 / 100;
+            const int ay = girl_y + girl_size * 78 / 100;
             for (int side = -1; side <= 1; side += 2) {
-                const float rip = fmodf(sec * 1.1f, 1.0f);
+                const float rip = fmodf(sec * 1.4f, 1.0f);
                 const int rr = 6 + static_cast<int>(rip * 9.0f);
                 const uint32_t col = BlendColor(
                     RED, bg, static_cast<int>(rip * 200.0f));
-                const int bx = pcx + side * (prop / 3 + rr);
-                px.Line(bx, prop_y + 4, bx + side * 3,
-                        prop_y + 10, col, 2);
-                px.Line(bx, prop_y + 14, bx + side * 3,
-                        prop_y + 20, col, 2);
+                const int bx = ax + side * rr;
+                px.Line(bx, ay - 8, bx + side * 3, ay - 2, col, 2);
+                px.Line(bx, ay + 2, bx + side * 3, ay + 8, col, 2);
             }
         } else {
-            GirlZzz(px, pcx + 18, prop_y + 2, 4, MUTED);
-            GirlZzz(px, pcx + 26, prop_y - 6, 3, SKY);
+            GirlZzz(px, w - 20, 12, 4, MUTED);
+            GirlZzz(px, w - 11, 5, 3, SKY);
         }
         break;
     }
     case GS_CALENDAR: {
-        icon(prop_x, prop_y, prop, CALENDAR, -1, -1);
-        // page flip right after the month changes
-        const int64_t age = now - calendar_changed_at;
-        if (age >= 0 && age < 700) {
-            const float flip =
-                GirlEase(static_cast<float>(age) / 700.0f);
-            const int pw =
-                static_cast<int>((1.0f - flip) * prop * 0.7f);
-            if (pw > 2)
-                px.RawRect(prop_x + prop - pw, prop_y + 3, pw,
-                           prop - 6, 0xFFF3CE, 3);
-        }
-        // today dot pulsing under the calendar
+        // she flips the calendar page herself; today dot pulses
         const int today = param % 32;
         if (today > 0) {
             const float pulse =
                 0.5f + 0.5f * sinf(sec * 3.14159265f);
-            px.Circle(pcx, prop_y + prop + 3,
-                      pulse > 0.6f ? 3 : 2, RED);
+            px.Circle(w - 22, h / 2,
+                      pulse > 0.6f ? 4 : 3, RED);
+            px.Circle(w - 22, h / 2, 2, WHITE);
         }
-        GirlSparkle(px, girl_x + girl_size + 10, 12, 3, GOLD);
+        GirlSparkle(px, girl_x + girl_size + 14, 10, 3, GOLD);
         break;
     }
     case GS_COUNTER: {
         const int64_t age = now - counter_changed;
-        float scale = 1.0f;
-        if (age >= 0 && age < 450)
-            scale = 1.0f + sinf(static_cast<float>(age) / 450.0f *
-                                3.14159265f) * 0.13f;
-        const int size = static_cast<int>(prop * scale);
-        icon(pcx - size / 2, pcy - size / 2, size, COUNTER, -1, -1);
         if (age >= 0 && age < 700) {
             const float rise =
                 static_cast<float>(age) / 700.0f;
-            GirlSparkle(px, pcx - 20,
-                        prop_y + 8 -
-                            static_cast<int>(rise * 8.0f),
-                        3, GOLD);
-            GirlSparkle(px, pcx + 20,
-                        prop_y + 14 -
-                            static_cast<int>(rise * 10.0f),
-                        4, PINK);
+            const int px_x = girl_x + girl_size + 22;
+            const int py_y = 22 - static_cast<int>(rise * 12.0f);
+            // "+1" pop beside her counter
+            px.Line(px_x - 5, py_y, px_x + 5, py_y, PINK, 3);
+            px.Line(px_x, py_y - 5, px_x, py_y + 5, PINK, 3);
+            GirlSparkle(px, px_x + 22, py_y + 8, 3, GOLD);
+            GirlSparkle(px, px_x + 30, py_y + 22, 4, PINK);
+        }
+        break;
+    }
+    case GS_DICE: {
+        // She throws; the big dice flies from her hand, bounces
+        // on the ground and settles showing the result face.
+        const int mode = param / 100000;
+        const int shown = (param / 10) % 10000;
+        const bool rolling = (param % 10) == 1;
+        const bool has_result = (param % 10) == 2;
+        const int ground_y = h - 16;
+        px.RawRect(58, ground_y + 14, 64, 4, 0xDCE8F4, 2);
+        if (mode == 1) {
+            // fortune: a stick rises out beside her as it settles
+            const int64_t age = now - dice_started;
+            float rise = has_result ? 1.0f
+                : rolling ? GirlEase(ClampF(
+                      static_cast<float>(age) / 1300.0f, 0.0f, 1.0f))
+                : 0.0f;
+            const int tube_x = 92, tube_y = ground_y - 6;
+            px.RawRect(tube_x - 9, tube_y - 26, 18, 30, BROWN, 4);
+            px.RawRect(tube_x - 9, tube_y - 26, 18, 6, RED, 3);
+            if (rise > 0.05f) {
+                const int stick_h =
+                    8 + static_cast<int>(rise * 30.0f);
+                px.RawRect(tube_x - 3, tube_y - 26 - stick_h,
+                           6, stick_h, 0xE8C88A, 2);
+                px.Circle(tube_x, tube_y - 26 - stick_h + 5, 3,
+                          RED);
+            }
+            if (has_result)
+                GirlSparkle(px, tube_x + 18, tube_y - 44, 4, GOLD);
+            break;
+        }
+        // dice / random: big dice physics
+        const int face = shown > 0 ? (shown - 1) % 6 + 1 : 5;
+        float dx = 96.0f, dy = ground_y - 2.0f, ang = 0.0f;
+        const int64_t age = now - dice_started;
+        if (rolling) {
+            const float t = ClampF(
+                static_cast<float>(age) / 1400.0f, 0.0f, 1.0f);
+            // throw arc from her hand (58,30) to the ground,
+            // then two damped bounces
+            dx = GirlLerp(58.0f, 96.0f, GirlEase(t));
+            if (t < 0.45f) {
+                const float u = t / 0.45f;
+                dy = GirlLerp(26.0f, ground_y - 2.0f, u * u) -
+                     sinf(u * 3.14159265f) * 10.0f;
+            } else {
+                const float u = (t - 0.45f) / 0.55f;
+                dy = ground_y - 2.0f -
+                     fabsf(sinf(u * 3.14159265f * 2.0f)) *
+                     16.0f * (1.0f - u);
+            }
+            ang = t * 720.0f;
+        } else if (!has_result) {
+            dx = 96.0f;
+            dy = ground_y - 2.0f +
+                 sinf(sec * 6.2831853f / 2.4f) * 1.5f;
+        }
+        const int cx = static_cast<int>(dx);
+        const int cy = static_cast<int>(dy);
+        const int half = 15;
+        // shadow grows as the dice nears the ground
+        const int shadow_w = Clamp(
+            30 - (ground_y - cy) / 2, 10, 30);
+        px.RawRect(cx - shadow_w / 2, ground_y + 13,
+                   shadow_w, 4, 0xC9DCEC, 2);
+        const float rad = ang * 3.14159265f / 180.0f;
+        const float cs = cosf(rad), sn = sinf(rad);
+        auto rot_pt = [&](float lx, float ly, int& ox, int& oy) {
+            ox = cx + static_cast<int>(lx * cs - ly * sn);
+            oy = cy + static_cast<int>(lx * sn + ly * cs);
+        };
+        // filled rotated square via scanline of rotated corners
+        int corner_x[4], corner_y[4];
+        const float cxy[4][2] = {{-half,-half},{half,-half},
+                                 {half,half},{-half,half}};
+        for (int i = 0; i < 4; ++i)
+            rot_pt(cxy[i][0], cxy[i][1], corner_x[i], corner_y[i]);
+        for (int yy = cy - half - 6; yy <= cy + half + 6; ++yy) {
+            int lo = 999, hi = -999;
+            for (int i = 0; i < 4; ++i) {
+                int j = (i + 1) % 4;
+                int y1 = corner_y[i], y2 = corner_y[j];
+                if ((yy < y1 && yy < y2) || (yy > y1 && yy > y2))
+                    continue;
+                if (y1 == y2) continue;
+                float u = static_cast<float>(yy - y1) / (y2 - y1);
+                int xx = corner_x[i] + static_cast<int>(
+                    u * (corner_x[j] - corner_x[i]));
+                if (xx < lo) lo = xx;
+                if (xx > hi) hi = xx;
+            }
+            if (hi >= lo)
+                px.Line(lo, yy, hi, yy, WHITE, 1);
+        }
+        for (int i = 0; i < 4; ++i) {
+            int j = (i + 1) % 4;
+            px.Line(corner_x[i], corner_y[i],
+                    corner_x[j], corner_y[j], INK, 2);
+        }
+        // pips for the face, rotated with the dice
+        static const float pip_xy[6][6][2] = {
+            {{0,0},{0,0},{0,0},{0,0},{0,0},{0,0}},
+            {{-7,-7},{7,7},{0,0},{0,0},{0,0},{0,0}},
+            {{-7,-7},{0,0},{7,7},{0,0},{0,0},{0,0}},
+            {{-7,-7},{7,-7},{-7,7},{7,7},{0,0},{0,0}},
+            {{-7,-7},{7,-7},{0,0},{-7,7},{7,7},{0,0}},
+            {{-7,-7},{7,-7},{-7,0},{7,0},{-7,7},{7,7}},
+        };
+        for (int i = 0; i < face; ++i) {
+            int ox, oy;
+            rot_pt(pip_xy[face - 1][i][0], pip_xy[face - 1][i][1],
+                   ox, oy);
+            px.Circle(ox, oy, face == 1 ? 5 : 3,
+                      face == 1 ? RED : INK);
+        }
+        if (has_result) {
+            GirlSparkle(px, cx - 24, cy - 22, 4, GOLD);
+            GirlSparkle(px, cx + 24, cy - 16, 3, PINK);
         }
         break;
     }
@@ -8245,17 +8546,12 @@ static void RenderDice(int64_t now) {
 
     Header(DICE, modes[dice_mode]);
 
-    int offset = 0;
-
-    if (dice_rolling) {
-        static const int positions[] = {-3, 1, 3, 0};
-        offset = positions[(now / 75) % 4];
-    }
-
-    int shown = dice_rolling ? dice_display : dice_result;
-
-    ui.art[1].Icon(32 + offset, 28, 64, DICE,
-                   shown > 0 ? (shown - 1) % 6 + 1 : 5);
+    const int shown = dice_rolling ? dice_display : dice_result;
+    const int state = dice_rolling ? 1 : (dice_result > 0 ? 2 : 0);
+    const int param = dice_mode * 100000 +
+                      (shown > 0 ? shown : 0) * 10 + state;
+    ui.art[1].Put(0, 26, 128, 72, GRAPH_GIRL, GS_DICE, param,
+                  static_cast<int>((now / 50) % 100000));
 
     char text[24];
 
@@ -8264,12 +8560,12 @@ static void RenderDice(int64_t now) {
     else
         snprintf(text, sizeof(text), "%d", shown);
 
-    Number(text, 99, 3, dice_rolling ? ORANGE : BLUE);
+    Number(text, 101, 3, dice_rolling ? ORANGE : BLUE);
 
     Footer("↑↓切换 #抽取");
 }
 
-// -----------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
 // 喝水提醒
 // -----------------------------------------------------------------------------
 
