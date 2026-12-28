@@ -1,5 +1,5 @@
 // hajimi_apps.cc
-// v29 per-app pose animations (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
+// v30 sharper per-app pose animations (112px frames); v29 (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
 
@@ -6639,62 +6639,71 @@ static void GirlRender(int size, float head_deg, float bob_src,
 }
 
 
-// v29: render one 72x72 pose frame (same girl, per-app action) at
+// v30: render one 112x112 pose frame (same girl, per-app action) at
 // dest size with rotation (deg, around lower centre), squash
-// (scale_y), vertical bob in dest px. Bilinear sampling, background
-// from the packed flood-fill mask. No crossfade: pose changes are
-// masked by a brief squash dip in DrawGirlScene.
+// (scale_y), vertical bob in dest px. Catmull-Rom cubic sampling
+// (sharper than v29 bilinear), background from the packed flood-fill
+// mask. No crossfade: pose changes are masked by a brief squash dip
+// in DrawGirlScene. v29 was soft because 72px frames were resampled
+// every frame; 112px source + cubic + pre-sharpened frames fix that.
+static float PoseCubic(float t) {
+    // Catmull-Rom kernel, t in [0,2)
+    t = fabsf(t);
+    if (t < 1.0f) return 1.5f*t*t*t - 2.5f*t*t + 1.0f;
+    if (t < 2.0f) return -0.5f*t*t*t + 2.5f*t*t - 4.0f*t + 2.0f;
+    return 0.0f;
+}
 static void PoseRender(int pose, int size, float rot_deg,
                        float scale_y, float bob_px, uint32_t bg) {
     size = Clamp(size, 16, 124);
+    const int S = kPoseSize;
     const uint16_t* src = kPoseFrames[pose];
     const uint8_t* mask = kPoseMasks[pose];
     const uint16_t bg565 = GirlRgb565(bg);
     const float rad = rot_deg * 3.14159265f / 180.0f;
     const float cs = cosf(rad), sn = sinf(rad);
     const float cx = size / 2.0f, cy = size * 0.82f;
+    const float bgr = (bg565 >> 11) & 31;
+    const float bgg = (bg565 >> 5) & 63;
+    const float bgb = bg565 & 31;
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
             float dx = x + 0.5f - cx;
             float dy = (y + 0.5f - bob_px - cy) / scale_y;
             float rx = dx * cs + dy * sn + cx;
             float ry = -dx * sn + dy * cs + cy;
-            // 1.14x centre zoom: pose content fills the frame
-            float sx = 36.0f + (rx - cx) * (72.0f / size) / 1.14f;
-            float sy = 38.0f + (ry - cy) * (72.0f / size) / 1.14f;
-            if (sx < -1 || sy < -1 || sx > 72 || sy > 72) {
+            // 1.10x centre zoom: pose content fills the frame
+            float sx = S * 0.5f + (rx - cx) * (S / static_cast<float>(size)) / 1.10f;
+            float sy = S * 0.53f + (ry - cy) * (S / static_cast<float>(size)) / 1.10f;
+            if (sx < -2 || sy < -2 || sx > S + 1 || sy > S + 1) {
                 kGirlCanvas[y * size + x] = bg565;
                 continue;
             }
             int x0 = static_cast<int>(floorf(sx));
             int y0 = static_cast<int>(floorf(sy));
             float fx = sx - x0, fy = sy - y0;
-            float r = 0, g = 0, b = 0, a = 0;
-            for (int j = 0; j < 2; ++j) {
-                for (int i = 0; i < 2; ++i) {
-                    int xx = x0 + i, yy = y0 + j;
-                    float wgt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
-                    if (xx < 0 || yy < 0 || xx >= 72 || yy >= 72) {
-                        r += ((bg565 >> 11) & 31) * wgt;
-                        g += ((bg565 >> 5) & 63) * wgt;
-                        b += (bg565 & 31) * wgt;
+            float r = 0, g = 0, b = 0;
+            for (int j = -1; j < 3; ++j) {
+                float wy = PoseCubic(fy - j);
+                int yy = y0 + j;
+                for (int i = -1; i < 3; ++i) {
+                    float wgt = PoseCubic(fx - i) * wy;
+                    int xx = x0 + i;
+                    if (xx < 0 || yy < 0 || xx >= S || yy >= S) {
+                        r += bgr * wgt; g += bgg * wgt; b += bgb * wgt;
                         continue;
                     }
-                    int idx = yy * 72 + xx;
+                    int idx = yy * S + xx;
                     if (mask[idx >> 3] & (1 << (idx & 7))) {
-                        r += ((bg565 >> 11) & 31) * wgt;
-                        g += ((bg565 >> 5) & 63) * wgt;
-                        b += (bg565 & 31) * wgt;
+                        r += bgr * wgt; g += bgg * wgt; b += bgb * wgt;
                     } else {
                         uint16_t v = src[idx];
                         r += ((v >> 11) & 31) * wgt;
                         g += ((v >> 5) & 63) * wgt;
                         b += (v & 31) * wgt;
-                        a += wgt;
                     }
                 }
             }
-            (void)a;
             kGirlCanvas[y * size + x] = static_cast<uint16_t>(
                 (Clamp(static_cast<int>(r + 0.5f), 0, 31) << 11) |
                 (Clamp(static_cast<int>(g + 0.5f), 0, 63) << 5) |
@@ -6786,7 +6795,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
     } else if (strip) {
         girl_size = h - 2; girl_x = 3; girl_y = 1;
     } else {
-        girl_size = h - 4; girl_x = 2; girl_y = 2;
+        girl_size = h - 2; girl_x = 0; girl_y = 1;  // v30: bigger, sharper
     }
     const int prop = strip ? h - 8 : 46;
     const int prop_x = w - prop - 6;
@@ -6817,8 +6826,8 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         else blend = 0.0f;
         pose = blend < 0.5f ? a : b;
         const float dip = sinf(blend * 3.14159265f);
-        squash = 1.0f - dip * 0.07f;
-        bob += dip * 1.6f;
+        squash = 1.0f - dip * 0.035f;  // v30 gentler
+        bob += dip * 1.2f;
         return blend;
     };
 
@@ -6851,13 +6860,13 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             pose = POSE_WOOD_HIT;
             hit01 = GirlEase(static_cast<float>(age) / 160.0f);
             bob += hit01 * 1.5f;
-            squash = 1.0f - hit01 * 0.04f;
+            squash = 1.0f - hit01 * 0.02f;
         } else if (age >= 160 && age < 700) {
             // mallet rises back up, swap at the dip
             const float t =
                 GirlEase(static_cast<float>(age - 160) / 540.0f);
             pose = t < 0.5f ? POSE_WOOD_HIT : POSE_WOOD_RAISE;
-            squash = 1.0f - sinf(t * 3.14159265f) * 0.06f;
+            squash = 1.0f - sinf(t * 3.14159265f) * 0.03f;
             hit01 = 1.0f - t;
         } else {
             pose = POSE_WOOD_RAISE;
@@ -6915,7 +6924,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             const float frac = fmodf(sec, 1.0f);
             if (frac < 0.18f)
                 squash = 1.0f -
-                    sinf(frac / 0.18f * 3.14159265f) * 0.05f;
+                    sinf(frac / 0.18f * 3.14159265f) * 0.025f;
         }
     } else if (scene == GS_ALARM) {
         const bool on = (param / 2000) % 2 == 1;
@@ -6956,7 +6965,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
         if (age >= 0 && age < 700) {
             const float t =
                 GirlEase(static_cast<float>(age) / 700.0f);
-            squash = 1.0f - sinf(t * 3.14159265f) * 0.08f;
+            squash = 1.0f - sinf(t * 3.14159265f) * 0.04f;
             rot += sinf(t * 3.14159265f) * 3.0f;
         }
     } else if (scene == GS_COUNTER) {
@@ -6966,7 +6975,7 @@ static void DrawGirlScene(const Pen& p, int w, int h,
             // finger presses the counter button
             squash = 1.0f -
                 sinf(static_cast<float>(age) / 420.0f *
-                     3.14159265f) * 0.07f;
+                     3.14159265f) * 0.035f;
             bob += sinf(static_cast<float>(age) / 420.0f *
                         3.14159265f) * 1.4f;
         }
