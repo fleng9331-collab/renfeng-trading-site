@@ -130,6 +130,10 @@ void SetDisplay(const char* status, const char* emotion, const char* chat) {
 // periods 240-500ms, neutral 300ms with one blink per 4.8s cycle.
 std::atomic<bool> g_animator_started{false};
 std::atomic<bool> g_applying_frame{false};  // suppress self-notification
+// v40 perf: set when code outside the animator paints a frame over
+// ours; the animator then repaints its current frame exactly once
+// (replaces v39's blind 2s periodic SetEmotion refresh).
+std::atomic<bool> g_external_frame_dirty{false};
 char g_base_emotion[24] = "neutral";
 volatile bool g_base_changed = false;
 
@@ -392,7 +396,6 @@ void AnimatorTask(void*) {
     int idx = 0;
     char current[24] = "";
     char last_applied[24] = "";
-    int64_t last_apply_ms = 0;
 
     int64_t idle_since = esp_timer_get_time() / 1000;
     int64_t wait_accum_ms = 0;   // v39: pose phase kept across modes
@@ -452,15 +455,19 @@ void AnimatorTask(void*) {
     };
 
     auto apply = [&](const char* frame, int64_t now) {
-        // Periodic refresh (2s) also repairs external overwrites
-        // within a mode.
-        if (strcmp(frame, last_applied) == 0 && now - last_apply_ms < 2000)
+        // v40 perf: pure dedup. Same frame => no SetEmotion, no PNG
+        // decode, no LVGL layout (v39 re-applied every 2s, stalling
+        // chat/status behind decode+layout). Repaint once only if
+        // an external SetEmotion overwrote the face.
+        if (strcmp(frame, last_applied) == 0 &&
+            !g_external_frame_dirty.exchange(false))
             return;
+        g_external_frame_dirty.store(false);
         auto* display = Board::GetInstance().GetDisplay();
         if (!display) return;
         strncpy(last_applied, frame, sizeof(last_applied) - 1);
         last_applied[sizeof(last_applied) - 1] = '\0';
-        last_apply_ms = now;
+        (void)now;
         g_applying_frame = true;
         display->SetEmotion(frame);
         g_applying_frame = false;
@@ -474,7 +481,7 @@ void AnimatorTask(void*) {
     };
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(50));  // v39: 50ms poll for blink timing
+        vTaskDelay(pdMS_TO_TICKS(100));  // v40 perf: was 50ms in v39
         const int64_t now = esp_timer_get_time() / 1000;
         const int64_t dt = now - last_tick;
         last_tick = now;
@@ -500,6 +507,7 @@ void AnimatorTask(void*) {
             g_base_changed = false;
             idx = 0;
             speak_next = 0;
+            last_applied[0] = '\0';  // v40 perf: repaint once, not periodic
             if (override_idx < 0) {
                 strncpy(g_snap_emotion, current, sizeof(g_snap_emotion) - 1);
                 g_snap_emotion[sizeof(g_snap_emotion) - 1] = '\0';
@@ -838,7 +846,13 @@ void OnServerEmotion(const char* emotion) {
         }
     }
     if (IsGameActive() || IsAppsActive()) return;  // v14/v15 animator paused
-    if (!emotion || g_applying_frame.load() || IsFrameName(emotion)) return;
+    if (!emotion || g_applying_frame.load()) return;
+    if (IsFrameName(emotion)) {
+        // v40 perf: someone else (exit/stop-song/SetDisplay) painted
+        // a frame directly; animator repaints its own frame once.
+        g_external_frame_dirty.store(true);
+        return;
+    }
     if (strcmp(g_base_emotion, emotion) == 0) return;
     strncpy(g_base_emotion, emotion, sizeof(g_base_emotion) - 1);
     g_base_emotion[sizeof(g_base_emotion) - 1] = '\0';
