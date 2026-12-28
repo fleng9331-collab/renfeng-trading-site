@@ -1,5 +1,5 @@
 // hajimi_apps.cc
-// v31 sharpest per-app pose animations (124px frames, native-size
+// v31 sharpest per-app pose animations (248px supersampled frames,
 // display, zoom capped at native sampling, damped rot/squash); v29 (v27 home frozen); v28 base (v27 home frozen); v21 base / ESP32-S3 / ST7735 128x160 / LVGL 9
 // 已验证节拍音 Ogg Opus 解码、节拍计算、城市时区换算及天气请求乱序处理。
 // 未在完整目标工程中编译及实机验证。
@@ -27,6 +27,7 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
@@ -6653,6 +6654,99 @@ static float PoseCubic(float t) {
     if (t < 2.0f) return -0.5f*t*t*t + 2.5f*t*t - 4.0f*t + 2.0f;
     return 0.0f;
 }
+// v31 supersample decode cache: 248px indexed+LZSS pose -> box
+// downsample 2x2 -> 124 RGB565 + mask, cached for 2 poses in PSRAM
+// (two_pose swaps a/b). Decode only on pose change, never per frame.
+struct PoseCacheSlot {
+    int pose = -1;
+    uint16_t* img = nullptr;
+    uint8_t* mask = nullptr;
+};
+static PoseCacheSlot kPoseCache[2];
+static int kPoseCacheNext = 0;
+static uint8_t* kPoseScratch = nullptr;
+static bool PoseDecode(int pose, const uint16_t** out_src,
+                       const uint8_t** out_mask) {
+    for (auto& slot : kPoseCache) {
+        if (slot.pose == pose && slot.img) {
+            *out_src = slot.img; *out_mask = slot.mask;
+            return true;
+        }
+    }
+    if (!kPoseScratch) {
+        kPoseScratch = static_cast<uint8_t*>(heap_caps_malloc(
+            kPoseSrcSize * kPoseSrcSize,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!kPoseScratch)
+            kPoseScratch = static_cast<uint8_t*>(
+                malloc(kPoseSrcSize * kPoseSrcSize));
+        if (!kPoseScratch) return false;
+    }
+    PoseCacheSlot& slot = kPoseCache[kPoseCacheNext];
+    kPoseCacheNext ^= 1;
+    if (!slot.img) {
+        slot.img = static_cast<uint16_t*>(heap_caps_malloc(
+            kPoseSize * kPoseSize * 2,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        slot.mask = static_cast<uint8_t*>(heap_caps_malloc(
+            (kPoseSize * kPoseSize + 7) / 8,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!slot.img || !slot.mask) return false;
+    }
+    // LZSS decode: flag byte per 8 tokens, match = 12-bit offset-1
+    // + 4-bit length-3
+    const uint8_t* in = kPoseLz[pose];
+    const uint32_t in_len = kPoseLzLen[pose];
+    const int total = kPoseSrcSize * kPoseSrcSize;
+    uint32_t ip = 0;
+    int op = 0;
+    while (op < total && ip < in_len) {
+        const uint8_t flag = in[ip++];
+        for (int bit = 0; bit < 8 && op < total; ++bit) {
+            if (flag & (1 << bit)) {
+                const uint32_t v = (in[ip] << 8) | in[ip + 1];
+                ip += 2;
+                const int off = (v >> 4) + 1;
+                const int len = (v & 15) + 3;
+                for (int k = 0; k < len && op < total; ++k) {
+                    kPoseScratch[op] = kPoseScratch[op - off];
+                    ++op;
+                }
+            } else {
+                kPoseScratch[op++] = in[ip++];
+            }
+        }
+    }
+    if (op < total) return false;
+    const uint16_t* pal = kPosePals[pose];
+    memset(slot.mask, 0, (kPoseSize * kPoseSize + 7) / 8);
+    for (int y = 0; y < kPoseSize; ++y) {
+        for (int x = 0; x < kPoseSize; ++x) {
+            int r = 0, g = 0, b = 0, bg_count = 0;
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    const uint8_t idx = kPoseScratch[
+                        (2 * y + dy) * kPoseSrcSize + 2 * x + dx];
+                    if (idx == 255) ++bg_count;
+                    const uint16_t v = pal[idx];
+                    r += (v >> 11) & 31;
+                    g += (v >> 5) & 63;
+                    b += v & 31;
+                }
+            }
+            const int o = y * kPoseSize + x;
+            slot.img[o] = static_cast<uint16_t>(
+                (((r + 2) / 4) << 11) | (((g + 2) / 4) << 5) |
+                ((b + 2) / 4));
+            if (bg_count >= 3) slot.mask[o >> 3] |= 1 << (o & 7);
+        }
+    }
+    slot.pose = pose;
+    *out_src = slot.img;
+    *out_mask = slot.mask;
+    return true;
+}
+
 static void PoseRender(int pose, int size, float rot_deg,
                        float scale_y, float bob_px, uint32_t bg) {
     size = Clamp(size, 16, 124);
@@ -6660,8 +6754,22 @@ static void PoseRender(int pose, int size, float rot_deg,
     scale_y = 1.0f + (scale_y - 1.0f) * 0.4f;
     bob_px = floorf(bob_px + 0.5f);
     const int S = kPoseSize;
-    const uint16_t* src = kPoseFrames[pose];
-    const uint8_t* mask = kPoseMasks[pose];
+    const uint16_t* src = nullptr;
+    const uint8_t* mask = nullptr;
+    if (!PoseDecode(pose, &src, &mask)) {
+        // allocation failure: blank canvas, never crash the app
+        const uint16_t bg565 = GirlRgb565(bg);
+        for (int i = 0; i < size * size; ++i) kGirlCanvas[i] = bg565;
+        kGirlImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+        kGirlImage.header.cf = LV_COLOR_FORMAT_RGB565;
+        kGirlImage.header.w = size;
+        kGirlImage.header.h = size;
+        kGirlImage.header.stride = size * 2;
+        kGirlImage.data_size = size * size * 2;
+        kGirlImage.data =
+            reinterpret_cast<const uint8_t*>(kGirlCanvas);
+        return;
+    }
     const uint16_t bg565 = GirlRgb565(bg);
     const float rad = rot_deg * 3.14159265f / 180.0f;
     const float cs = cosf(rad), sn = sinf(rad);
