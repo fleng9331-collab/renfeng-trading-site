@@ -14,6 +14,17 @@ namespace hajimi {
 // self.presence.get_state MCP tool. No auto-greeting / auto-speech:
 // that is a later stage, after the sensing accuracy is proven.
 
+// OUT polarity switch (v42): true = high level means someone is
+// present (LD2410D docs; current v41 behavior, unchanged). On
+// 2026-12-30 the device showed "absent" with the user right in
+// front of the sensor; cause NOT yet determined (angle / wiring /
+// GPIO / power / polarity all still possible), so do NOT flip this
+// on suspicion. Only if a controlled test proves the polarity is
+// reversed (e.g. pill reliably shows present when the room is
+// empty and absent when occupied), change this one constant to
+// false and rebuild -- no other code change needed.
+constexpr bool kPresenceOutHighMeansPresent = true;
+
 constexpr int64_t kPresencePollMs = 200;
 // Arrive: continuous high for this long confirms "present".
 constexpr int64_t kPresenceArriveMs = 800;

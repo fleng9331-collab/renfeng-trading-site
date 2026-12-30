@@ -98,9 +98,15 @@ void PresenceTask(void*) {
     vTaskDelay(pdMS_TO_TICKS(1000));
     PresenceDebouncer deb;
     for (;;) {
-        const bool high = gpio_get_level(kPresenceGpio) != 0;
+        // `high` = interpreted "someone present" signal fed to the
+        // debouncer; g_raw_high keeps the actual electrical level
+        // for reporting. With kPresenceOutHighMeansPresent=true
+        // (v41 behavior) the two are identical.
+        const bool raw_level_high = gpio_get_level(kPresenceGpio) != 0;
+        const bool high = kPresenceOutHighMeansPresent ? raw_level_high
+                                                        : !raw_level_high;
         const int64_t now = NowMs();
-        g_raw_high.store(high);
+        g_raw_high.store(raw_level_high);
         if (deb.Update(high, now)) {
             g_state.store(static_cast<int>(deb.state));
             g_state_since_ms.store(deb.state_since_ms);
@@ -173,8 +179,12 @@ std::string PresenceStateText() {
         }
         out += buf;
     }
-    out += raw_high ? "；感应器此刻的原始信号是高电平（有人）"
-                    : "；感应器此刻的原始信号是低电平（没人）";
+    const bool present_signal =
+        kPresenceOutHighMeansPresent ? raw_high : !raw_high;
+    out += raw_high ? "；感应器此刻的原始信号是高电平"
+                    : "；感应器此刻的原始信号是低电平";
+    out += present_signal ? "（按当前极性设置表示有人）"
+                          : "（按当前极性设置表示没人）";
     out += "。这是人体存在感应，不是摄像头：你只能知道有没有人、"
            "大概在不在，不能说看见长相或具体动作。回答时自然带出"
            "即可，不要提工具或程序。";

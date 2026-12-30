@@ -361,13 +361,16 @@ const char* const kWaitPoseDescs[] = {
     "双手托腮看着冷风，慢慢眨眼",
 };
 constexpr int64_t kWaitPoseMs = 30000;
-// v39 independent blink: random 2.8-5.5s interval, eyes closed only
-// 120-160ms (was a fixed 4.6s phase tied to pose start, 220ms, plus
-// 900ms closed-eye steps inside the speaking sequences).
+// v39 independent blink: random 2.8-5.5s interval. v42: eyes-closed
+// hold lengthened 120-160ms -> 220-280ms. The blink frames in assets
+// are fully closed, but with the v40 100ms animator tick the closed
+// frame showed for only ~100ms and read as a half-blink on device;
+// 220-280ms at the restored 50ms tick keeps the fully-closed frame
+// stably on screen for several ticks.
 constexpr int64_t kBlinkMinMs = 2800;
 constexpr int64_t kBlinkMaxMs = 5500;
-constexpr int64_t kBlinkClosedMinMs = 120;
-constexpr int64_t kBlinkClosedMaxMs = 160;
+constexpr int64_t kBlinkClosedMinMs = 220;
+constexpr int64_t kBlinkClosedMaxMs = 280;
 constexpr int64_t kModeDebounceMs = 400;  // v39 mode debounce
 constexpr int64_t kOverrideAfterSpeakMs = 2500;
 
@@ -482,7 +485,14 @@ void AnimatorTask(void*) {
     };
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(100));  // v40 perf: was 50ms in v39
+        // v42: animator tick back to 50ms (v40 perf made it 100ms,
+        // which quantized the blink closed frame to ~100ms = the
+        // half-blink look). Safe against the v40 lag: apply() above
+        // is pure dedup (same frame => no SetEmotion / PNG decode /
+        // LVGL layout, repaint only if an external SetEmotion
+        // overwrote the face), so the extra ticks only re-check
+        // timers; listening/speaking never force a redraw.
+        vTaskDelay(pdMS_TO_TICKS(50));
         const int64_t now = esp_timer_get_time() / 1000;
         const int64_t dt = now - last_tick;
         last_tick = now;
