@@ -5,8 +5,9 @@ namespace hajimi {
 bool PlayLocalSong(std::string* msg);
 void StopLocalSong();
 bool IsLocalSongPlaying();
-// Registers self.music.play_local / self.music.stop_local and the v36
-// self-awareness tools self.screen.get_state / self.face.set_emotion.
+// Registers self.music.play_local / self.music.stop_local, the v36
+// self-awareness tools self.screen.get_state / self.face.set_emotion,
+// and the v41 self.presence.get_state (also starts presence sensing).
 // Call from InitializeTools(). Also starts the emotion animator (v13).
 void RegisterMusicTools();
 // v13: called (via patch.py) from LcdDisplay::SetEmotion whenever the

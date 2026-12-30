@@ -6,6 +6,7 @@
 #include "hajimi_music.h"
 #include "hajimi_game.h"  // v14 game gating
 #include "hajimi_apps.h"  // v15 apps gating
+#include "hajimi_presence.h"  // v41 LD2410D presence on GPIO8
 
 #include <algorithm>
 #include <atomic>
@@ -967,6 +968,18 @@ void RegisterMusicTools() {
             bool ok = SetSelfEmotion(emotion.c_str(), &msg);
             return ok ? ReturnValue(msg)
                       : ReturnValue(std::string("failed: ") + msg);
+        });
+    // v41 human-presence sensing (LD2410D OUT on GPIO8). Sensing +
+    // indicator + this read-only tool only; no auto-greeting yet.
+    PresenceInit();
+    mcp.AddTool("self.presence.get_state",
+        "读取你的人体感应结果：现在有没有人在你面前、这个状态持续了多久、感应器此刻的原始信号。"
+        "被问到有人吗、你能感应到我吗、我走开你知道吗、你面前有人吗，或话题和有没有人在有关时，先调用它看一眼再回答，不要编。"
+        "这是人体存在感应，不是摄像头：只能知道有没有人，不能说看见长相、衣服或具体动作。"
+        "不要每轮对话都调用，不要向用户提工具或程序。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            return ReturnValue(PresenceStateText());
         });
 }
 
